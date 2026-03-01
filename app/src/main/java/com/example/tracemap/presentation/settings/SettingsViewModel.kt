@@ -1,9 +1,12 @@
 package com.example.tracemap.presentation.settings
 
 import android.content.ContentResolver
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.tracemap.data.model.GitHubRelease
+import com.example.tracemap.data.service.UpdateChecker
 import com.example.tracemap.domain.model.AdminLevel
 import com.example.tracemap.domain.model.Footprint
 import com.example.tracemap.domain.repository.FootprintRepository
@@ -28,7 +31,8 @@ import javax.inject.Inject
  */
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
-    private val footprintRepository: FootprintRepository
+    private val footprintRepository: FootprintRepository,
+    private val updateChecker: UpdateChecker
 ) : ViewModel() {
 
     private val jsonFormat = Json {
@@ -52,6 +56,9 @@ class SettingsViewModel @Inject constructor(
             is SettingsIntent.ConfirmClearAll -> clearAllData()
             is SettingsIntent.DismissClearConfirm -> dismissClearConfirm()
             is SettingsIntent.ClearMessage -> clearMessage()
+            is SettingsIntent.CheckUpdate -> checkForUpdate()
+            is SettingsIntent.DownloadUpdate -> downloadUpdate(intent.release)
+            is SettingsIntent.DismissUpdateDialog -> dismissUpdateDialog()
         }
     }
 
@@ -206,6 +213,57 @@ class SettingsViewModel @Inject constructor(
     private fun clearMessage() {
         _state.value = _state.value.copy(message = null)
     }
+
+    /**
+     * 检查更新
+     */
+    private fun checkForUpdate() {
+        viewModelScope.launch {
+            _state.value = _state.value.copy(
+                isCheckingUpdate = true,
+                updateError = null
+            )
+
+            updateChecker.checkForUpdate()
+                .onSuccess { release ->
+                    _state.value = _state.value.copy(
+                        isCheckingUpdate = false,
+                        latestRelease = release,
+                        currentVersion = updateChecker.getCurrentVersion().versionName
+                    )
+                }
+                .onFailure { e ->
+                    _state.value = _state.value.copy(
+                        isCheckingUpdate = false,
+                        updateError = e.message ?: "检查更新失败"
+                    )
+                }
+        }
+    }
+
+    /**
+     * 下载更新（打开浏览器下载页面）
+     */
+    private fun downloadUpdate(release: GitHubRelease) {
+        val downloadUrl = updateChecker.getApkDownloadUrl(release)
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        _state.value = _state.value.copy(
+            downloadIntent = intent,
+            latestRelease = null
+        )
+    }
+
+    /**
+     * 关闭更新对话框
+     */
+    private fun dismissUpdateDialog() {
+        _state.value = _state.value.copy(
+            latestRelease = null,
+            updateError = null
+        )
+    }
 }
 
 /**
@@ -214,7 +272,12 @@ class SettingsViewModel @Inject constructor(
 data class SettingsState(
     val statistics: Map<AdminLevel, Int> = emptyMap(),
     val message: String? = null,
-    val showClearConfirm: Boolean = false
+    val showClearConfirm: Boolean = false,
+    val isCheckingUpdate: Boolean = false,
+    val latestRelease: GitHubRelease? = null,
+    val currentVersion: String = "",
+    val updateError: String? = null,
+    val downloadIntent: Intent? = null
 )
 
 /**
@@ -229,4 +292,7 @@ sealed class SettingsIntent {
     object ConfirmClearAll : SettingsIntent()
     object DismissClearConfirm : SettingsIntent()
     object ClearMessage : SettingsIntent()
+    object CheckUpdate : SettingsIntent()
+    data class DownloadUpdate(val release: GitHubRelease) : SettingsIntent()
+    object DismissUpdateDialog : SettingsIntent()
 }

@@ -11,6 +11,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,6 +23,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.example.tracemap.domain.model.Footprint
+import com.example.tracemap.presentation.components.CheckingUpdateDialog
+import com.example.tracemap.presentation.components.NoUpdateDialog
+import com.example.tracemap.presentation.components.UpdateDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
@@ -55,6 +60,15 @@ fun SettingsScreen(
     ) { uri ->
         uri?.let {
             viewModel.handleIntent(SettingsIntent.ExportData(it, context.contentResolver))
+        }
+    }
+
+    // 处理下载更新 Intent
+    LaunchedEffect(state.downloadIntent) {
+        state.downloadIntent?.let { intent ->
+            context.startActivity(intent)
+            // 清除 intent 避免重复启动
+            viewModel.handleIntent(SettingsIntent.DismissUpdateDialog)
         }
     }
 
@@ -106,7 +120,11 @@ fun SettingsScreen(
         Spacer(modifier = Modifier.height(24.dp))
 
         // 关于
-        AboutSection(modifier = Modifier.fillMaxWidth())
+        AboutSection(
+            currentVersion = state.currentVersion,
+            onCheckUpdate = { viewModel.handleIntent(SettingsIntent.CheckUpdate) },
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 
     // 显示消息
@@ -138,6 +156,31 @@ fun SettingsScreen(
                     Text("取消", fontSize = 18.sp)
                 }
             }
+        )
+    }
+
+    // 检查更新中对话框
+    if (state.isCheckingUpdate) {
+        CheckingUpdateDialog(
+            onDismiss = { viewModel.handleIntent(SettingsIntent.DismissUpdateDialog) }
+        )
+    }
+
+    // 有新版本对话框
+    state.latestRelease?.let { release ->
+        UpdateDialog(
+            release = release,
+            currentVersion = state.currentVersion,
+            onDismiss = { viewModel.handleIntent(SettingsIntent.DismissUpdateDialog) },
+            onDownload = { viewModel.handleIntent(SettingsIntent.DownloadUpdate(release)) }
+        )
+    }
+
+    // 无更新对话框（仅在检查完成后显示）
+    state.updateError?.let { error ->
+        NoUpdateDialog(
+            currentVersion = state.currentVersion,
+            onDismiss = { viewModel.handleIntent(SettingsIntent.DismissUpdateDialog) }
         )
     }
 }
@@ -281,7 +324,11 @@ fun SettingsButton(
  * 关于区域
  */
 @Composable
-fun AboutSection(modifier: Modifier = Modifier) {
+fun AboutSection(
+    currentVersion: String,
+    onCheckUpdate: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     Card(modifier = modifier) {
         Column(
             modifier = Modifier
@@ -296,19 +343,49 @@ fun AboutSection(modifier: Modifier = Modifier) {
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            Text(
-                text = "足迹地图 v1.0",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Medium
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "足迹地图",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "当前版本: $currentVersion",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             Text(
                 text = "记录和展示您到访过的中国城市",
                 fontSize = 16.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 检查更新按钮
+            FilledTonalButton(
+                onClick = onCheckUpdate,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Default.SystemUpdate,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("检查更新", fontSize = 16.sp)
+            }
         }
     }
 }
