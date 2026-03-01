@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">足迹地图</string>
+    <string name="map_tab">地图</string>
+    <string name="list_tab">列表</string>
+    <string name="settings_tab">设置</string>
+    <string name="province_level">省级</string>
+    <string name="city_level">市级</string>
+    <string name="county_level">县级</string>
+    <string name="add_footprint">添加足迹</string>
+    <string name="edit_footprint">编辑足迹</string>
+    <string name="delete_footprint">删除足迹</string>
+    <string name="visit_date">访问日期</string>
+    <string name="note">备注</string>
+    <string name="save">保存</string>
+    <string name="cancel">取消</string>
+    <string name="delete">删除</string>
+    <string name="confirm_delete">确认删除</string>
+    <string name="export_data">导出数据</string>
+    <string name="import_data">导入数据</string>
+    <string name="export_csv">导出为CSV</string>
+    <string name="export_json">导出为JSON</string>
+    <string name="import_json">导入JSON</string>
+    <string name="statistics">统计</string>
+    <string name="total_provinces">已访问省份</string>
+    <string name="total_cities">已访问城市</string>
+    <string name="total_counties">已访问区县</string>
+    <string name="back">返回</string>
+    <string name="no_footprints">暂无足迹记录</string>
+    <string name="loading">加载中…</string>
+    <string name="error_loading">加载失败</string>
+    <string name="select_date">选择日期</string>
+    <string name="enter_note">输入备注（可选）</string>
+    <string name="confirm">确认</string>
+</resources>
