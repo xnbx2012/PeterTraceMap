@@ -15,8 +15,8 @@ android {
         applicationId = "com.example.tracemap"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0"
+        versionCode = 4
+        versionName = "2.1"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -88,6 +88,9 @@ dependencies {
 
     // EXIF photo metadata
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+
+    // Low-power background auto check-in
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
 
     // Testing
     testImplementation("junit:junit:4.13.2")

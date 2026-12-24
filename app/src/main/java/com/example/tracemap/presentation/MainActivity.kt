@@ -39,6 +39,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,7 +54,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.lifecycleScope
 import com.example.tracemap.data.preferences.UserPreferencesRepository
+import com.example.tracemap.data.service.AutoCheckInManager
+import com.example.tracemap.data.service.StartupIncrementalSyncManager
 import com.example.tracemap.domain.model.Footprint
 import com.example.tracemap.domain.model.PlaceSearchItem
 import com.example.tracemap.presentation.edit.AddFootprintSheet
@@ -74,6 +78,20 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var prefs: UserPreferencesRepository
 
+    @Inject
+    lateinit var autoCheckInManager: AutoCheckInManager
+
+    @Inject
+    lateinit var startupSyncManager: StartupIncrementalSyncManager
+
+    override fun onStart() {
+        super.onStart()
+        autoCheckInManager.triggerOpportunisticCheckIfNeeded()
+        lifecycleScope.launch {
+            startupSyncManager.runIncrementalSyncIfAllowed()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -83,7 +101,10 @@ class MainActivity : ComponentActivity() {
             val isDark = resolveIsDarkTheme(themeMode)
 
             TraceMapTheme(darkTheme = isDark) {
-                AppShell(isDark = isDark)
+                AppShell(
+                    isDark = isDark,
+                    startupSyncManager = startupSyncManager
+                )
             }
         }
     }
@@ -106,7 +127,10 @@ private val TAB_DESTINATIONS = listOf(
  * - 物理弹簧滑动过渡动画，彻底告别廉价淡入淡出！
  */
 @Composable
-private fun AppShell(isDark: Boolean) {
+private fun AppShell(
+    isDark: Boolean,
+    startupSyncManager: StartupIncrementalSyncManager
+) {
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { TAB_DESTINATIONS.size })
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -120,6 +144,12 @@ private fun AppShell(isDark: Boolean) {
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        startupSyncManager.syncEvents.collect { msg ->
+            showToast(msg)
         }
     }
 

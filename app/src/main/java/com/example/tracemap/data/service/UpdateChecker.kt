@@ -44,7 +44,7 @@ class UpdateChecker @Inject constructor(
             @Suppress("DEPRECATION")
             packageInfo.versionCode
         }
-        val versionName = packageInfo.versionName ?: "2.0"
+        val versionName = packageInfo.versionName ?: "2.1"
         return AppVersion(versionCode, versionName)
     }
 

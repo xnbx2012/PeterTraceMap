@@ -8,9 +8,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.tracemap.data.model.GitHubRelease
 import com.example.tracemap.data.preferences.ThemeMode
 import com.example.tracemap.data.preferences.UserPreferencesRepository
+import com.example.tracemap.data.service.AutoCheckInManager
 import com.example.tracemap.data.service.DiscoveredFootprint
 import com.example.tracemap.data.service.ExifScanEvent
 import com.example.tracemap.data.service.PhotoExifScanner
+import com.example.tracemap.data.service.TravelRecordScanner
 import com.example.tracemap.data.service.UpdateChecker
 import com.example.tracemap.domain.model.AdminLevel
 import com.example.tracemap.domain.model.Footprint
@@ -18,6 +20,7 @@ import com.example.tracemap.domain.repository.FootprintRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +36,12 @@ import java.util.Date
 import java.util.Locale
 import javax.inject.Inject
 
+enum class ScanSource(val title: String) {
+    ALBUM("相册照片和视频"),
+    SMS("出行与欢迎短信"),
+    CALENDAR("系统日历行程")
+}
+
 sealed class UpdateCheckState {
     object Idle : UpdateCheckState()
     object Checking : UpdateCheckState()
@@ -41,22 +50,25 @@ sealed class UpdateCheckState {
     data class Error(val message: String) : UpdateCheckState()
 }
 
-sealed class ExifImportState {
-    object Idle : ExifImportState()
+sealed class ScanImportState {
+    object Idle : ScanImportState()
     data class Scanning(
+        val source: ScanSource,
         val scanned: Int,
         val total: Int,
-        val matchedPhotos: Int,
+        val matchedItems: Int,
         val uniquePlaces: Int,
-        val latestPlace: String
-    ) : ExifImportState()
+        val latestPlace: String,
+        val stageLabel: String
+    ) : ScanImportState()
     data class Preview(
-        val totalPhotos: Int,
-        val matchedPhotos: Int,
-        val items: List<DiscoveredFootprint>
-    ) : ExifImportState()
-    object Importing : ExifImportState()
-    data class Error(val message: String) : ExifImportState()
+        val source: ScanSource,
+        val summaryHint: String,
+        val items: List<DiscoveredFootprint>,
+        val selectedKeys: Set<String>
+    ) : ScanImportState()
+    object Importing : ScanImportState()
+    data class Error(val source: ScanSource, val message: String) : ScanImportState()
 }
 
 @HiltViewModel
@@ -64,7 +76,9 @@ class SettingsViewModel @Inject constructor(
     private val footprintRepository: FootprintRepository,
     private val updateChecker: UpdateChecker,
     private val prefs: UserPreferencesRepository,
-    private val photoExifScanner: PhotoExifScanner
+    private val photoExifScanner: PhotoExifScanner,
+    private val travelRecordScanner: TravelRecordScanner,
+    private val autoCheckInManager: AutoCheckInManager
 ) : ViewModel() {
 
     private val jsonFormat = Json {
@@ -75,17 +89,41 @@ class SettingsViewModel @Inject constructor(
     private val _state = MutableStateFlow(
         SettingsState(
             currentVersion = updateChecker.getCurrentVersion().versionName,
-            themeMode = prefs.themeMode.value
+            themeMode = prefs.themeMode.value,
+            autoCheckInEnabled = prefs.autoCheckInEnabled.value,
+            lastAutoCheckInPlace = prefs.lastAutoCheckInPlace.value,
+            autoSyncOnLaunchEnabled = prefs.autoSyncOnLaunchEnabled.value,
+            lastAutoSyncSummary = prefs.lastAutoSyncSummary.value
         )
     )
     val state: StateFlow<SettingsState> = _state.asStateFlow()
 
-    private var exifScanJob: Job? = null
+    private var scanJob: Job? = null
 
     init {
         viewModelScope.launch {
             prefs.themeMode.collect { mode ->
                 _state.update { it.copy(themeMode = mode) }
+            }
+        }
+        viewModelScope.launch {
+            prefs.autoCheckInEnabled.collect { enabled ->
+                _state.update { it.copy(autoCheckInEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            prefs.lastAutoCheckInPlace.collect { place ->
+                _state.update { it.copy(lastAutoCheckInPlace = place) }
+            }
+        }
+        viewModelScope.launch {
+            prefs.autoSyncOnLaunchEnabled.collect { enabled ->
+                _state.update { it.copy(autoSyncOnLaunchEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            prefs.lastAutoSyncSummary.collect { summary ->
+                _state.update { it.copy(lastAutoSyncSummary = summary) }
             }
         }
         viewModelScope.launch {
@@ -100,41 +138,118 @@ class SettingsViewModel @Inject constructor(
         prefs.setThemeMode(mode)
     }
 
-    fun startExifScan() {
-        exifScanJob?.cancel()
-        exifScanJob = viewModelScope.launch {
+    fun enableAutoCheckIn() {
+        autoCheckInManager.enableAutoCheckIn()
+        _state.update { it.copy(message = "已开启跨城自动打卡，到达新地方会自动帮您记录") }
+    }
+
+    fun disableAutoCheckIn() {
+        autoCheckInManager.disableAutoCheckIn()
+        _state.update { it.copy(message = "已关闭跨城自动打卡") }
+    }
+
+    fun setAutoSyncOnLaunchEnabled(enabled: Boolean) {
+        prefs.setAutoSyncOnLaunchEnabled(enabled)
+        _state.update {
+            it.copy(
+                message = if (enabled) "已开启：每次打开应用自动增量更新足迹" else "已关闭自动增量更新"
+            )
+        }
+    }
+
+    fun resetScanCheckpoints() {
+        prefs.resetAllScanCheckpoints()
+        _state.update {
+            it.copy(message = "已重置增量进度，下次扫描将重新检查全部记录（已记录的仍会自动跳过）")
+        }
+    }
+
+    fun startAlbumScan(includeImages: Boolean, includeVideos: Boolean) {
+        runScan(
+            source = ScanSource.ALBUM,
+            flow = photoExifScanner.scanAlbumMedia(
+                includeImages = includeImages,
+                includeVideos = includeVideos,
+                sinceAddedSec = prefs.lastAlbumScanSec
+            )
+        )
+    }
+
+    fun startSmsScan() {
+        runScan(
+            source = ScanSource.SMS,
+            flow = travelRecordScanner.scanSms(sinceMillis = prefs.lastSmsScanMillis)
+        )
+    }
+
+    fun startCalendarScan() {
+        runScan(
+            source = ScanSource.CALENDAR,
+            flow = travelRecordScanner.scanCalendar(sinceMillis = prefs.lastCalendarScanMillis)
+        )
+    }
+
+    private fun runScan(source: ScanSource, flow: Flow<ExifScanEvent>) {
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
             _state.update {
-                it.copy(exifState = ExifImportState.Scanning(0, 0, 0, 0, ""))
+                it.copy(
+                    scanState = ScanImportState.Scanning(
+                        source = source,
+                        scanned = 0,
+                        total = 0,
+                        matchedItems = 0,
+                        uniquePlaces = 0,
+                        latestPlace = "",
+                        stageLabel = "正在准备扫描…"
+                    )
+                )
             }
-            photoExifScanner.scanAllPhotos().collect { event ->
+            flow.collect { event ->
                 when (event) {
                     is ExifScanEvent.Progress -> {
                         _state.update {
                             it.copy(
-                                exifState = ExifImportState.Scanning(
+                                scanState = ScanImportState.Scanning(
+                                    source = source,
                                     scanned = event.scanned,
                                     total = event.total,
-                                    matchedPhotos = event.matchedPhotos,
+                                    matchedItems = event.matchedItems,
                                     uniquePlaces = event.uniquePlaces,
-                                    latestPlace = event.latestPlace
+                                    latestPlace = event.latestPlace,
+                                    stageLabel = event.stageLabel
                                 )
                             )
                         }
                     }
                     is ExifScanEvent.Completed -> {
+                        if (event.maxMediaTimestamp > 0L) {
+                            when (source) {
+                                ScanSource.ALBUM -> prefs.setLastAlbumScanSec(event.maxMediaTimestamp)
+                                ScanSource.SMS -> prefs.setLastSmsScanMillis(event.maxMediaTimestamp)
+                                ScanSource.CALENDAR -> prefs.setLastCalendarScanMillis(event.maxMediaTimestamp)
+                            }
+                        }
+                        val defaultSelected = event.discovered
+                            .filter { !it.alreadyExists }
+                            .map { it.uniqueKey }
+                            .toSet()
+                        val timeStr = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date())
+                        prefs.setLastAutoSyncSummary("上次同步 $timeStr · 发现 ${defaultSelected.size} 条新增")
                         _state.update {
                             it.copy(
-                                exifState = ExifImportState.Preview(
-                                    totalPhotos = event.totalPhotos,
-                                    matchedPhotos = event.matchedPhotos,
-                                    items = event.discovered
+                                scanState = ScanImportState.Preview(
+                                    source = source,
+                                    summaryHint = event.summaryHint,
+                                    items = event.discovered,
+                                    selectedKeys = defaultSelected
                                 )
                             )
                         }
                     }
                     is ExifScanEvent.Failed -> {
                         _state.update {
-                            it.copy(exifState = ExifImportState.Error(event.message))
+                            it.copy(scanState = ScanImportState.Error(source, event.message))
                         }
                     }
                 }
@@ -142,27 +257,45 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun cancelExifScan() {
-        exifScanJob?.cancel()
-        exifScanJob = null
-        _state.update { it.copy(exifState = ExifImportState.Idle) }
+    fun togglePreviewSelection(uniqueKey: String) {
+        _state.update { s ->
+            val p = s.scanState as? ScanImportState.Preview ?: return@update s
+            val next = if (uniqueKey in p.selectedKeys) {
+                p.selectedKeys - uniqueKey
+            } else {
+                p.selectedKeys + uniqueKey
+            }
+            s.copy(scanState = p.copy(selectedKeys = next))
+        }
     }
 
-    fun confirmExifImport(items: List<DiscoveredFootprint>) {
+    fun cancelScan() {
+        scanJob?.cancel()
+        scanJob = null
+        _state.update { it.copy(scanState = ScanImportState.Idle) }
+    }
+
+    fun confirmSelectedImport() {
+        val preview = _state.value.scanState as? ScanImportState.Preview ?: return
+        val chosen = preview.items.filter { !it.alreadyExists && it.uniqueKey in preview.selectedKeys }
+        if (chosen.isEmpty()) {
+            _state.update { it.copy(scanState = ScanImportState.Idle) }
+            return
+        }
         viewModelScope.launch {
-            _state.update { it.copy(exifState = ExifImportState.Importing) }
+            _state.update { it.copy(scanState = ScanImportState.Importing) }
             try {
-                val added = photoExifScanner.importDiscovered(items)
+                val added = photoExifScanner.importDiscovered(chosen)
                 _state.update {
                     it.copy(
-                        exifState = ExifImportState.Idle,
-                        message = if (added > 0) "已自动导入 $added 条新足迹" else "所有识别出的地点都已记录过啦"
+                        scanState = ScanImportState.Idle,
+                        message = if (added > 0) "已成功导入 $added 条新足迹" else "所选地点都已经记录过啦"
                     )
                 }
             } catch (e: Exception) {
                 _state.update {
                     it.copy(
-                        exifState = ExifImportState.Idle,
+                        scanState = ScanImportState.Idle,
                         message = "导入失败：${e.message}"
                     )
                 }
@@ -214,7 +347,6 @@ class SettingsViewModel @Inject constructor(
                 }
                 val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA)
                 val csv = buildString {
-                    // Add UTF-8 BOM so Excel opens Chinese correctly
                     append('\uFEFF')
                     appendLine("地点,访问日期,备注")
                     for (fp in footprints) {
@@ -247,6 +379,7 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 footprintRepository.deleteAllFootprints()
+                prefs.resetAllScanCheckpoints()
                 _state.update {
                     it.copy(showClearConfirm = false, message = "已清空全部足迹")
                 }
@@ -315,10 +448,14 @@ class SettingsViewModel @Inject constructor(
 data class SettingsState(
     val statistics: Map<AdminLevel, Int> = emptyMap(),
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val currentVersion: String = "2.0",
+    val autoCheckInEnabled: Boolean = false,
+    val lastAutoCheckInPlace: String = "",
+    val autoSyncOnLaunchEnabled: Boolean = true,
+    val lastAutoSyncSummary: String = "",
+    val currentVersion: String = "2.1",
     val message: String? = null,
     val showClearConfirm: Boolean = false,
     val updateState: UpdateCheckState = UpdateCheckState.Idle,
-    val exifState: ExifImportState = ExifImportState.Idle,
+    val scanState: ScanImportState = ScanImportState.Idle,
     val downloadIntent: Intent? = null
 )

@@ -30,20 +30,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BrightnessAuto
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -51,12 +54,16 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,6 +82,8 @@ import com.example.tracemap.data.preferences.ThemeMode
 import com.example.tracemap.domain.model.AdminLevel
 import com.example.tracemap.presentation.components.CheckingUpdateDialog
 import com.example.tracemap.presentation.components.NoUpdateDialog
+import com.example.tracemap.presentation.components.PermissionPromptKind
+import com.example.tracemap.presentation.components.PermissionRationaleDialog
 import com.example.tracemap.presentation.components.UpdateDialog
 import com.example.tracemap.presentation.components.UpdateErrorDialog
 import java.text.SimpleDateFormat
@@ -82,11 +91,11 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 现代化适老化设置页：
- * - 外观模式手动切换（跟随系统 / 白昼 / 暗黑），即时联动地图与全应用
- * - 一键扫描相册 EXIF 信息自动填充足迹记录
- * - 清晰易懂的备份/恢复/导出表格功能
- * - 修复版本号比较逻辑的检查更新
+ * 现代化适老化设置页（v2.1）：
+ * - 每申请一项权限前，先弹窗用简短口语告诉用户用途
+ * - 自动寻找足迹：相册（照片+短视频）/ 出行与欢迎短信 / 系统日历行程
+ * - 跨城自动打卡：低耗电网络定位后台记录
+ * - 外观切换 / 备份恢复 / 导出表格 / 检查更新
  */
 @Composable
 fun SettingsScreen(
@@ -96,7 +105,13 @@ fun SettingsScreen(
     val state by viewModel.state.collectAsState()
     val context = LocalContext.current
 
-    // Snackbar feedback
+    // Currently shown friendly conversational permission dialog
+    var pendingRationale by remember { mutableStateOf<PermissionPromptKind?>(null) }
+
+    fun isGranted(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
     LaunchedEffect(state.message) {
         state.message?.let { msg ->
             onShowMessage(msg)
@@ -104,7 +119,6 @@ fun SettingsScreen(
         }
     }
 
-    // Download update intent
     LaunchedEffect(state.downloadIntent) {
         state.downloadIntent?.let { intent ->
             context.startActivity(intent)
@@ -112,26 +126,105 @@ fun SettingsScreen(
         }
     }
 
-    // Permission launcher for EXIF photo scan
-    val photoPermissionLauncher = rememberLauncherForActivityResult(
+    // ---- Step-by-step launchers (every single one preceded by PermissionRationaleDialog) ----
+
+    // 1. Album (Photos + Videos)
+    val albumPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        val hasImageAccess = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            grants[Manifest.permission.READ_MEDIA_IMAGES] == true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val imgOk = grants[Manifest.permission.READ_MEDIA_IMAGES] == true || isGranted(Manifest.permission.READ_MEDIA_IMAGES)
+            val vidOk = grants[Manifest.permission.READ_MEDIA_VIDEO] == true || isGranted(Manifest.permission.READ_MEDIA_VIDEO)
+            if (imgOk || vidOk) {
+                viewModel.startAlbumScan(includeImages = imgOk, includeVideos = vidOk)
+            } else {
+                onShowMessage("没有允许读取相册，暂时没法扫描照片和视频哦")
+            }
         } else {
-            grants[Manifest.permission.READ_EXTERNAL_STORAGE] == true
-        }
-        if (hasImageAccess) {
-            viewModel.startExifScan()
-        } else {
-            onShowMessage("需要相册读取权限才能自动识别照片足迹")
+            val ok = grants[Manifest.permission.READ_EXTERNAL_STORAGE] == true || isGranted(Manifest.permission.READ_EXTERNAL_STORAGE)
+            if (ok) {
+                viewModel.startAlbumScan(includeImages = true, includeVideos = true)
+            } else {
+                onShowMessage("没有允许读取相册，暂时没法扫描照片和视频哦")
+            }
         }
     }
 
-    fun requestExifScanWithPermissions() {
-        val perms = buildList {
+    // 2. SMS
+    val smsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.startSmsScan()
+        } else {
+            onShowMessage("没有允许读取短信，暂时没法帮您找出行短信哦")
+        }
+    }
+
+    // 3. Calendar
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.startCalendarScan()
+        } else {
+            onShowMessage("没有允许读取日历，暂时没法整理日历行程哦")
+        }
+    }
+
+    // 4. Auto check-in chain: COARSE_LOCATION -> BACKGROUND_LOCATION -> POST_NOTIFICATIONS
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.enableAutoCheckIn()
+    }
+
+    fun continueToNotificationOrEnable() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !isGranted(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            pendingRationale = PermissionPromptKind.NOTIFICATIONS
+        } else {
+            viewModel.enableAutoCheckIn()
+        }
+    }
+
+    val backgroundLocationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            onShowMessage("没选“始终允许”也可以用，会在您打开 App 时自动帮您打卡")
+        }
+        continueToNotificationOrEnable()
+    }
+
+    fun continueToBackgroundOrNext() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            !isGranted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        ) {
+            pendingRationale = PermissionPromptKind.LOCATION_BACKGROUND
+        } else {
+            continueToNotificationOrEnable()
+        }
+    }
+
+    val coarseLocationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            continueToBackgroundOrNext()
+        } else {
+            onShowMessage("没有允许获取大概位置，没法开启自动打卡哦")
+        }
+    }
+
+    // ---- Trigger helpers ----
+
+    fun requestAlbumScan() {
+        val needed = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.READ_MEDIA_IMAGES)
+                add(Manifest.permission.READ_MEDIA_VIDEO)
             } else {
                 add(Manifest.permission.READ_EXTERNAL_STORAGE)
             }
@@ -139,13 +232,35 @@ fun SettingsScreen(
                 add(Manifest.permission.ACCESS_MEDIA_LOCATION)
             }
         }
-        val allGranted = perms.all {
-            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-        }
+        val allGranted = needed.all { isGranted(it) }
         if (allGranted) {
-            viewModel.startExifScan()
+            viewModel.startAlbumScan(includeImages = true, includeVideos = true)
         } else {
-            photoPermissionLauncher.launch(perms.toTypedArray())
+            pendingRationale = PermissionPromptKind.ALBUM_MEDIA
+        }
+    }
+
+    fun requestSmsScan() {
+        if (isGranted(Manifest.permission.READ_SMS)) {
+            viewModel.startSmsScan()
+        } else {
+            pendingRationale = PermissionPromptKind.SMS
+        }
+    }
+
+    fun requestCalendarScan() {
+        if (isGranted(Manifest.permission.READ_CALENDAR)) {
+            viewModel.startCalendarScan()
+        } else {
+            pendingRationale = PermissionPromptKind.CALENDAR
+        }
+    }
+
+    fun requestEnableAutoCheckIn() {
+        if (!isGranted(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            pendingRationale = PermissionPromptKind.LOCATION_COARSE
+        } else {
+            continueToBackgroundOrNext()
         }
     }
 
@@ -186,54 +301,146 @@ fun SettingsScreen(
             color = MaterialTheme.colorScheme.onBackground
         )
 
-        // Hero card: Auto-import footprints from album EXIF
+        // Hero Card: Automatic footprint discovery (Album Photos+Videos / SMS / Calendar)
+        SettingsCard(title = "自动寻找我去过的地方") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "打开应用自动增量更新",
+                        style = MaterialTheme.typography.titleSmall.copy(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (state.lastAutoSyncSummary.isNotBlank()) {
+                            state.lastAutoSyncSummary
+                        } else {
+                            "自动扫描新增照片、短信和日历，已记录的不重复"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = state.autoSyncOnLaunchEnabled,
+                    onCheckedChange = { viewModel.setAutoSyncOnLaunchEnabled(it) }
+                )
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "手动扫描也为增量模式，全部在手机本地离线完成，绝不重复记录。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 6.dp)
+            )
+            SettingsActionRow(
+                icon = Icons.Rounded.PhotoLibrary,
+                title = "扫描相册（照片和视频）",
+                subtitle = "读取新增拍摄地点，找回照片和短视频足迹",
+                onClick = { requestAlbumScan() }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            SettingsActionRow(
+                icon = Icons.Rounded.Sms,
+                title = "扫描出行和欢迎短信",
+                subtitle = "识别新增的移动/联通/电信欢迎语、车票和酒店",
+                onClick = { requestSmsScan() }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            SettingsActionRow(
+                icon = Icons.Rounded.CalendarMonth,
+                title = "扫描系统日历行程",
+                subtitle = "识别手机日历里的新增车票和航班",
+                onClick = { requestCalendarScan() }
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = { viewModel.resetScanCheckpoints() }) {
+                    Text("重置增量记录（全量重扫）", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+
+        // Low-power background auto check-in card
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.primaryContainer
+            color = if (state.autoCheckInEnabled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+            border = BorderStroke(
+                1.dp,
+                if (state.autoCheckInEnabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                else MaterialTheme.colorScheme.outlineVariant
+            )
         ) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(46.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Rounded.PhotoLibrary,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "从相册自动识别足迹",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                        Text(
-                            text = "离线读取照片定位信息，一键生成足迹",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(14.dp))
-                Button(
-                    onClick = { requestExifScanWithPermissions() },
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                    shape = RoundedCornerShape(14.dp)
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (state.autoCheckInEnabled) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        ),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("开始扫描相册", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Icon(
+                        Icons.Rounded.MyLocation,
+                        contentDescription = null,
+                        tint = if (state.autoCheckInEnabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "跨城自动打卡",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = when {
+                            state.autoCheckInEnabled && state.lastAutoCheckInPlace.isNotBlank() ->
+                                "已开启 · 上次打卡：${state.lastAutoCheckInPlace}"
+                            state.autoCheckInEnabled ->
+                                "已开启 · 到了新区县自动点亮地图（很省电）"
+                            else ->
+                                "开启后，以后去新地方不用手动记"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.autoCheckInEnabled) {
+                            MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = state.autoCheckInEnabled,
+                    onCheckedChange = { wantOn ->
+                        if (wantOn) {
+                            requestEnableAutoCheckIn()
+                        } else {
+                            viewModel.disableAutoCheckIn()
+                        }
+                    }
+                )
             }
         }
 
@@ -257,7 +464,7 @@ fun SettingsScreen(
             }
         }
 
-        // Data Management (plain language)
+        // Data Management
         SettingsCard(title = "备份与整理") {
             SettingsActionRow(
                 icon = Icons.Rounded.CloudUpload,
@@ -334,6 +541,62 @@ fun SettingsScreen(
         }
     }
 
+    // Conversational pre-permission rationale dialog (shown before EVERY permission request)
+    pendingRationale?.let { kind ->
+        PermissionRationaleDialog(
+            kind = kind,
+            onDismiss = {
+                pendingRationale = null
+                if (kind == PermissionPromptKind.LOCATION_BACKGROUND || kind == PermissionPromptKind.NOTIFICATIONS) {
+                    // User already granted coarse location; still allow foreground auto check-in
+                    viewModel.enableAutoCheckIn()
+                }
+            },
+            onConfirm = {
+                pendingRationale = null
+                when (kind) {
+                    PermissionPromptKind.ALBUM_MEDIA -> {
+                        val perms = buildList {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                add(Manifest.permission.READ_MEDIA_IMAGES)
+                                add(Manifest.permission.READ_MEDIA_VIDEO)
+                            } else {
+                                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                add(Manifest.permission.ACCESS_MEDIA_LOCATION)
+                            }
+                        }
+                        albumPermissionLauncher.launch(perms.toTypedArray())
+                    }
+                    PermissionPromptKind.SMS -> {
+                        smsPermissionLauncher.launch(Manifest.permission.READ_SMS)
+                    }
+                    PermissionPromptKind.CALENDAR -> {
+                        calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                    }
+                    PermissionPromptKind.LOCATION_COARSE -> {
+                        coarseLocationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    }
+                    PermissionPromptKind.LOCATION_BACKGROUND -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                        } else {
+                            continueToNotificationOrEnable()
+                        }
+                    }
+                    PermissionPromptKind.NOTIFICATIONS -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            viewModel.enableAutoCheckIn()
+                        }
+                    }
+                }
+            }
+        )
+    }
+
     // Clear confirm dialog
     if (state.showClearConfirm) {
         AlertDialog(
@@ -376,12 +639,12 @@ fun SettingsScreen(
         )
     }
 
-    // EXIF Scan progress & preview dialogs
-    when (val es = state.exifState) {
-        is ExifImportState.Idle -> Unit
-        is ExifImportState.Scanning -> {
+    // Scan progress & preview dialogs (shared across Album, SMS, Calendar)
+    when (val ss = state.scanState) {
+        is ScanImportState.Idle -> Unit
+        is ScanImportState.Scanning -> {
             Dialog(
-                onDismissRequest = { viewModel.cancelExifScan() },
+                onDismissRequest = { viewModel.cancelScan() },
                 properties = DialogProperties(dismissOnClickOutside = false)
             ) {
                 Surface(
@@ -394,9 +657,9 @@ fun SettingsScreen(
                             .padding(24.dp)
                             .fillMaxWidth()
                     ) {
-                        Text("正在扫描相册…", style = MaterialTheme.typography.headlineSmall)
+                        Text("正在扫描${ss.source.title}…", style = MaterialTheme.typography.headlineSmall)
                         Spacer(modifier = Modifier.height(12.dp))
-                        val progress = if (es.total > 0) es.scanned.toFloat() / es.total.toFloat() else 0f
+                        val progress = if (ss.total > 0) ss.scanned.toFloat() / ss.total.toFloat() else 0f
                         LinearProgressIndicator(
                             progress = { progress },
                             modifier = Modifier
@@ -407,25 +670,25 @@ fun SettingsScreen(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = if (es.total > 0) "已检查 ${es.scanned} / ${es.total} 张照片" else "正在准备相册列表…",
+                            text = if (ss.total > 0) "${ss.stageLabel}（${ss.scanned} / ${ss.total}）" else ss.stageLabel,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "已识别到 ${es.uniquePlaces} 个足迹地点（${es.matchedPhotos} 张含定位照片）",
+                            text = "已找到 ${ss.uniquePlaces} 个足迹地点",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
-                        if (es.latestPlace.isNotBlank()) {
+                        if (ss.latestPlace.isNotBlank()) {
                             Text(
-                                text = "刚刚识别：${es.latestPlace}",
+                                text = "刚刚识别：${ss.latestPlace}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Spacer(modifier = Modifier.height(16.dp))
                         OutlinedButton(
-                            onClick = { viewModel.cancelExifScan() },
+                            onClick = { viewModel.cancelScan() },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("取消扫描")
@@ -434,9 +697,9 @@ fun SettingsScreen(
                 }
             }
         }
-        is ExifImportState.Preview -> {
-            val newItems = es.items.filter { !it.alreadyExists }
-            Dialog(onDismissRequest = { viewModel.cancelExifScan() }) {
+        is ScanImportState.Preview -> {
+            val selectedNewCount = ss.items.count { !it.alreadyExists && it.uniqueKey in ss.selectedKeys }
+            Dialog(onDismissRequest = { viewModel.cancelScan() }) {
                 Surface(
                     shape = MaterialTheme.shapes.large,
                     color = MaterialTheme.colorScheme.surface,
@@ -444,23 +707,25 @@ fun SettingsScreen(
                 ) {
                     Column(
                         modifier = Modifier
-                            .padding(22.dp)
+                            .padding(20.dp)
                             .fillMaxWidth()
                     ) {
                         Text(
-                            text = "识别完成",
+                            text = "${ss.source.title} · 识别完成",
                             style = MaterialTheme.typography.headlineSmall
                         )
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "共检查 ${es.totalPhotos} 张照片，找到 ${es.matchedPhotos} 张带位置的照片，发现 ${newItems.size} 条新足迹",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        if (es.items.isEmpty()) {
+                        if (ss.summaryHint.isNotBlank()) {
                             Text(
-                                text = "相册里没有找到包含中国位置信息的照片。",
+                                text = ss.summaryHint,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        if (ss.items.isEmpty()) {
+                            Text(
+                                text = "这次没有找到新的国内足迹记录。",
                                 style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.padding(vertical = 12.dp)
                             )
@@ -468,20 +733,34 @@ fun SettingsScreen(
                             LazyColumn(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(max = 260.dp),
+                                    .heightIn(max = 300.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                items(es.items) { item ->
+                                items(ss.items, key = { it.uniqueKey }) { item ->
+                                    val checked = !item.alreadyExists && item.uniqueKey in ss.selectedKeys
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerLow
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        modifier = Modifier.clickable(enabled = !item.alreadyExists) {
+                                            viewModel.togglePreviewSelection(item.uniqueKey)
+                                        }
                                     ) {
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                .padding(horizontal = 8.dp, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
+                                            if (!item.alreadyExists) {
+                                                Checkbox(
+                                                    checked = checked,
+                                                    onCheckedChange = {
+                                                        viewModel.togglePreviewSelection(item.uniqueKey)
+                                                    }
+                                                )
+                                            } else {
+                                                Spacer(modifier = Modifier.width(12.dp))
+                                            }
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
                                                     text = item.displayName,
@@ -491,23 +770,25 @@ fun SettingsScreen(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = "${item.dayKey} · ${item.photoCount}张照片",
+                                                    text = buildString {
+                                                        append(item.dayKey)
+                                                        append(" · ")
+                                                        append(item.sourceTag)
+                                                        if (item.photoCount > 0) append(" · ${item.photoCount}张图")
+                                                        if (item.videoCount > 0) append(" · ${item.videoCount}段视频")
+                                                    },
                                                     style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                             if (item.alreadyExists) {
                                                 Text(
                                                     text = "已记录",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            } else {
-                                                Text(
-                                                    text = "新增",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = MaterialTheme.colorScheme.primary
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(end = 8.dp)
                                                 )
                                             }
                                         }
@@ -515,23 +796,23 @@ fun SettingsScreen(
                                 }
                             }
                         }
-                        Spacer(modifier = Modifier.height(18.dp))
+                        Spacer(modifier = Modifier.height(16.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             OutlinedButton(
-                                onClick = { viewModel.cancelExifScan() },
+                                onClick = { viewModel.cancelScan() },
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text("关闭")
                             }
-                            if (newItems.isNotEmpty()) {
+                            if (selectedNewCount > 0) {
                                 Button(
-                                    onClick = { viewModel.confirmExifImport(es.items) },
+                                    onClick = { viewModel.confirmSelectedImport() },
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Text("导入 ${newItems.size} 条")
+                                    Text("导入 $selectedNewCount 条")
                                 }
                             }
                         }
@@ -539,7 +820,7 @@ fun SettingsScreen(
                 }
             }
         }
-        is ExifImportState.Importing -> {
+        is ScanImportState.Importing -> {
             Dialog(
                 onDismissRequest = {},
                 properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)
@@ -556,13 +837,13 @@ fun SettingsScreen(
                 }
             }
         }
-        is ExifImportState.Error -> {
+        is ScanImportState.Error -> {
             AlertDialog(
-                onDismissRequest = { viewModel.cancelExifScan() },
-                title = { Text("扫描失败") },
-                text = { Text(es.message) },
+                onDismissRequest = { viewModel.cancelScan() },
+                title = { Text("扫描遇到问题") },
+                text = { Text(ss.message) },
                 confirmButton = {
-                    Button(onClick = { viewModel.cancelExifScan() }) {
+                    Button(onClick = { viewModel.cancelScan() }) {
                         Text("知道了")
                     }
                 }

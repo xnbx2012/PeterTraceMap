@@ -50,6 +50,44 @@ class UserPreferencesRepository @Inject constructor(
     )
     val mapColorMode: StateFlow<MapColorMode> = _mapColorMode.asStateFlow()
 
+    private val _autoCheckInEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_CHECK_IN_ENABLED, false)
+    )
+    val autoCheckInEnabled: StateFlow<Boolean> = _autoCheckInEnabled.asStateFlow()
+
+    private val _lastAutoCheckInPlace = MutableStateFlow(
+        prefs.getString(KEY_LAST_AUTO_CHECK_IN_PLACE, "").orEmpty()
+    )
+    val lastAutoCheckInPlace: StateFlow<String> = _lastAutoCheckInPlace.asStateFlow()
+
+    private val _autoSyncOnLaunchEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_SYNC_ON_LAUNCH, true)
+    )
+    val autoSyncOnLaunchEnabled: StateFlow<Boolean> = _autoSyncOnLaunchEnabled.asStateFlow()
+
+    private val _lastAutoSyncSummary = MutableStateFlow(
+        prefs.getString(KEY_LAST_AUTO_SYNC_SUMMARY, "").orEmpty()
+    )
+    val lastAutoSyncSummary: StateFlow<String> = _lastAutoSyncSummary.asStateFlow()
+
+    val lastAutoCheckInCode: String?
+        get() = prefs.getString(KEY_LAST_AUTO_CHECK_IN_CODE, null)
+
+    val lastAutoCheckInTime: Long
+        get() = prefs.getLong(KEY_LAST_AUTO_CHECK_IN_TIME, 0L)
+
+    val lastAutoCheckAttemptTime: Long
+        get() = prefs.getLong(KEY_LAST_AUTO_CHECK_ATTEMPT_TIME, 0L)
+
+    val lastAlbumScanSec: Long
+        get() = prefs.getLong(KEY_LAST_ALBUM_SCAN_SEC, 0L)
+
+    val lastSmsScanMillis: Long
+        get() = prefs.getLong(KEY_LAST_SMS_SCAN_MS, 0L)
+
+    val lastCalendarScanMillis: Long
+        get() = prefs.getLong(KEY_LAST_CALENDAR_SCAN_MS, 0L)
+
     fun setThemeMode(mode: ThemeMode) {
         if (_themeMode.value == mode) return
         prefs.edit().putString(KEY_THEME_MODE, mode.key).apply()
@@ -68,10 +106,71 @@ class UserPreferencesRepository @Inject constructor(
         _mapColorMode.value = mode
     }
 
+    fun setAutoCheckInEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CHECK_IN_ENABLED, enabled).apply()
+        _autoCheckInEnabled.value = enabled
+    }
+
+    fun recordAutoCheckAttempt(timestamp: Long) {
+        prefs.edit().putLong(KEY_LAST_AUTO_CHECK_ATTEMPT_TIME, timestamp).apply()
+    }
+
+    fun recordAutoCheckIn(adminCode: String, placeName: String, timestamp: Long) {
+        prefs.edit()
+            .putString(KEY_LAST_AUTO_CHECK_IN_CODE, adminCode)
+            .putString(KEY_LAST_AUTO_CHECK_IN_PLACE, placeName)
+            .putLong(KEY_LAST_AUTO_CHECK_IN_TIME, timestamp)
+            .putLong(KEY_LAST_AUTO_CHECK_ATTEMPT_TIME, timestamp)
+            .apply()
+        _lastAutoCheckInPlace.value = placeName
+    }
+
+    fun setAutoSyncOnLaunchEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_SYNC_ON_LAUNCH, enabled).apply()
+        _autoSyncOnLaunchEnabled.value = enabled
+    }
+
+    fun setLastAlbumScanSec(sec: Long) {
+        prefs.edit().putLong(KEY_LAST_ALBUM_SCAN_SEC, sec).apply()
+    }
+
+    fun setLastSmsScanMillis(ms: Long) {
+        prefs.edit().putLong(KEY_LAST_SMS_SCAN_MS, ms).apply()
+    }
+
+    fun setLastCalendarScanMillis(ms: Long) {
+        prefs.edit().putLong(KEY_LAST_CALENDAR_SCAN_MS, ms).apply()
+    }
+
+    fun setLastAutoSyncSummary(text: String) {
+        prefs.edit().putString(KEY_LAST_AUTO_SYNC_SUMMARY, text).apply()
+        _lastAutoSyncSummary.value = text
+    }
+
+    fun resetAllScanCheckpoints() {
+        prefs.edit()
+            .putLong(KEY_LAST_ALBUM_SCAN_SEC, 0L)
+            .putLong(KEY_LAST_SMS_SCAN_MS, 0L)
+            .putLong(KEY_LAST_CALENDAR_SCAN_MS, 0L)
+            .putString(KEY_LAST_AUTO_SYNC_SUMMARY, "")
+            .apply()
+        _lastAutoSyncSummary.value = ""
+    }
+
     companion object {
         private const val PREFS_NAME = "trace_map_prefs"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_SHOW_LABELS = "show_map_labels"
         private const val KEY_MAP_COLOR_MODE = "map_color_mode"
+        private const val KEY_AUTO_CHECK_IN_ENABLED = "auto_check_in_enabled"
+        private const val KEY_LAST_AUTO_CHECK_IN_CODE = "last_auto_check_in_code"
+        private const val KEY_LAST_AUTO_CHECK_IN_PLACE = "last_auto_check_in_place"
+        private const val KEY_LAST_AUTO_CHECK_IN_TIME = "last_auto_check_in_time"
+        private const val KEY_LAST_AUTO_CHECK_ATTEMPT_TIME = "last_auto_check_attempt_time"
+        private const val KEY_AUTO_SYNC_ON_LAUNCH = "auto_sync_on_launch"
+        private const val KEY_LAST_ALBUM_SCAN_SEC = "last_album_scan_sec"
+        private const val KEY_LAST_SMS_SCAN_MS = "last_sms_scan_ms"
+        private const val KEY_LAST_CALENDAR_SCAN_MS = "last_calendar_scan_ms"
+        private const val KEY_LAST_AUTO_SYNC_SUMMARY = "last_auto_sync_summary"
     }
 }
