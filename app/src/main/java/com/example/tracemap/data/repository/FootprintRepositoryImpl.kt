@@ -12,55 +12,66 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * 足迹仓库实现
+ * 足迹仓库实现（统一规范化 9 位编码，并兼容历史 12 位记录）
  */
 @Singleton
 class FootprintRepositoryImpl @Inject constructor(
     private val footprintDao: FootprintDao
 ) : FootprintRepository {
 
+    private fun normalizeFootprint(footprint: Footprint): Footprint {
+        val normCode = AdminCode.normalizeCode(footprint.adminCode)
+        val level = try {
+            AdminCode.fromString(normCode).getLevel()
+        } catch (_: Exception) {
+            footprint.level
+        }
+        return footprint.copy(adminCode = normCode, level = level)
+    }
+
     override fun getAllFootprints(): Flow<List<Footprint>> {
         return footprintDao.getAllFootprints().map { entities ->
-            entities.map { it.toDomainModel() }
+            entities.map { normalizeFootprint(it.toDomainModel()) }
         }
     }
 
     override suspend fun getAllFootprintsOnce(): List<Footprint> {
-        return footprintDao.getAllFootprintsOnce().map { it.toDomainModel() }
+        return footprintDao.getAllFootprintsOnce().map { normalizeFootprint(it.toDomainModel()) }
     }
 
     override suspend fun getFootprintById(id: Long): Footprint? {
-        return footprintDao.getFootprintById(id)?.toDomainModel()
+        return footprintDao.getFootprintById(id)?.toDomainModel()?.let(::normalizeFootprint)
     }
 
     override suspend fun getFootprintByAdminCode(adminCode: String): Footprint? {
-        return footprintDao.getFootprintByAdminCode(adminCode)?.toDomainModel()
+        val norm = AdminCode.normalizeCode(adminCode)
+        return footprintDao.getFootprintByAdminCode(norm)?.toDomainModel()?.let(::normalizeFootprint)
     }
 
     override suspend fun getVisitedAdminCodes(): Set<String> {
-        return footprintDao.getVisitedAdminCodes().toSet()
+        return footprintDao.getVisitedAdminCodes().map { AdminCode.normalizeCode(it) }.toSet()
     }
 
     override fun getFootprintsByLevel(level: AdminLevel): Flow<List<Footprint>> {
         return footprintDao.getFootprintsByLevel(level).map { entities ->
-            entities.map { it.toDomainModel() }
+            entities.map { normalizeFootprint(it.toDomainModel()) }
         }
     }
 
     override fun searchFootprints(query: String): Flow<List<Footprint>> {
         return footprintDao.searchFootprints(query).map { entities ->
-            entities.map { it.toDomainModel() }
+            entities.map { normalizeFootprint(it.toDomainModel()) }
         }
     }
 
     override suspend fun insertFootprint(footprint: Footprint): Long {
-        val entity = FootprintEntity.fromDomainModel(footprint)
-        return footprintDao.insertFootprint(entity)
+        val normalized = normalizeFootprint(footprint)
+        return footprintDao.insertFootprint(FootprintEntity.fromDomainModel(normalized))
     }
 
     override suspend fun updateFootprint(footprint: Footprint) {
-        val entity = FootprintEntity.fromDomainModel(footprint)
-        footprintDao.updateFootprint(entity)
+        val normalized = normalizeFootprint(footprint)
+        footprintDao.updateFootprint(FootprintEntity.fromDomainModel(normalized))
     }
 
     override suspend fun deleteFootprint(footprint: Footprint) {
@@ -81,44 +92,35 @@ class FootprintRepositoryImpl @Inject constructor(
     }
 
     override suspend fun isVisited(adminCode: String): Boolean {
-        return footprintDao.isVisited(adminCode)
+        val norm = AdminCode.normalizeCode(adminCode)
+        return footprintDao.isVisited(norm)
     }
 
     override suspend fun getStatistics(): Map<AdminLevel, Int> {
-        // 获取所有已访问的行政编码
         val visitedCodes = footprintDao.getVisitedAdminCodes()
-
-        // 用于存储唯一编码的集合
         val provinceCodes = mutableSetOf<String>()
         val cityCodes = mutableSetOf<String>()
         val countyCodes = mutableSetOf<String>()
 
-        // 遍历所有已访问的编码，展开到所有级别
-        for (code in visitedCodes) {
+        for (raw in visitedCodes) {
             try {
-                val adminCode = AdminCode.fromString(code)
-
-                // 根据足迹的级别，将编码添加到相应的集合
-                // 同时将父级编码也添加到对应的集合
+                val adminCode = AdminCode.fromString(raw)
                 when (adminCode.getLevel()) {
                     AdminLevel.COUNTY -> {
-                        // 县级足迹：添加县级、市级、省级编码
                         countyCodes.add(adminCode.fullCode)
                         cityCodes.add(adminCode.cityFullCode)
                         provinceCodes.add(adminCode.provinceFullCode)
                     }
                     AdminLevel.CITY -> {
-                        // 市级足迹：添加市级、省级编码
                         cityCodes.add(adminCode.cityFullCode)
                         provinceCodes.add(adminCode.provinceFullCode)
                     }
                     AdminLevel.PROVINCE -> {
-                        // 省级足迹：只添加省级编码
                         provinceCodes.add(adminCode.provinceFullCode)
                     }
                 }
-            } catch (e: Exception) {
-                // 忽略无效编码
+            } catch (_: Exception) {
+                // Ignore invalid codes
             }
         }
 
@@ -130,11 +132,17 @@ class FootprintRepositoryImpl @Inject constructor(
     }
 
     override suspend fun importFootprints(footprints: List<Footprint>) {
-        val entities = footprints.map { FootprintEntity.fromDomainModel(it) }
+        val entities = footprints.map { FootprintEntity.fromDomainModel(normalizeFootprint(it)) }
         footprintDao.insertFootprints(entities)
     }
 
     override suspend fun getFootprintCountByRegion(adminCode: String): Int {
-        return footprintDao.getFootprintCountByRegion(adminCode)
+        val norm = AdminCode.normalizeCode(adminCode)
+        val prefix = when {
+            norm.endsWith("0000") -> norm.substring(0, 5)
+            norm.endsWith("00") -> norm.substring(0, 7)
+            else -> norm
+        }
+        return footprintDao.getFootprintCountByRegion(prefix)
     }
 }

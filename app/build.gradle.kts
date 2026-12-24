@@ -15,8 +15,8 @@ android {
         applicationId = "com.example.tracemap"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "2.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -67,8 +67,8 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.8.3")
 
     // Hilt
-    implementation("com.google.dagger:hilt-android:2.52")
-    ksp("com.google.dagger:hilt-compiler:2.52")
+    implementation("com.google.dagger:hilt-android:2.54")
+    ksp("com.google.dagger:hilt-compiler:2.54")
     implementation("androidx.hilt:hilt-navigation-compose:1.2.0")
 
     // Room
@@ -85,6 +85,12 @@ dependencies {
 
     // Network
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // EXIF photo metadata
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+
+    // Testing
+    testImplementation("junit:junit:4.13.2")
 
     // Debug
     debugImplementation("androidx.compose.ui:ui-tooling")

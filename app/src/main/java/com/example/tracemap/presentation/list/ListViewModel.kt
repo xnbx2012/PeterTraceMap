@@ -2,112 +2,107 @@ package com.example.tracemap.presentation.list
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.tracemap.domain.model.AdminCode
 import com.example.tracemap.domain.model.AdminLevel
 import com.example.tracemap.domain.model.Footprint
 import com.example.tracemap.domain.repository.FootprintRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 /**
- * 列表 ViewModel
+ * 响应式足迹列表 ViewModel（实时联动统计，搜索无延迟无竞态）
  */
 @HiltViewModel
 class ListViewModel @Inject constructor(
     private val footprintRepository: FootprintRepository
 ) : ViewModel() {
 
+    private val _searchQuery = MutableStateFlow("")
     private val _state = MutableStateFlow(ListState())
     val state: StateFlow<ListState> = _state.asStateFlow()
 
     init {
-        loadFootprints()
-        loadStatistics()
-    }
-
-    /**
-     * 处理意图
-     */
-    fun handleIntent(intent: ListIntent) {
-        when (intent) {
-            is ListIntent.Search -> searchFootprints(intent.query)
-            is ListIntent.DeleteFootprint -> deleteFootprint(intent.footprint)
-            is ListIntent.Refresh -> {
-                loadFootprints()
-                loadStatistics()
-            }
-        }
-    }
-
-    /**
-     * 加载足迹
-     */
-    private fun loadFootprints() {
         viewModelScope.launch {
-            footprintRepository.getAllFootprints().collect { footprints ->
-                _state.update { it.copy(footprints = footprints, isLoading = false) }
-            }
-        }
-    }
-
-    /**
-     * 加载统计信息
-     */
-    private fun loadStatistics() {
-        viewModelScope.launch {
-            val stats = footprintRepository.getStatistics()
-            _state.update { it.copy(statistics = stats) }
-        }
-    }
-
-    /**
-     * 搜索足迹
-     */
-    private fun searchFootprints(query: String) {
-        viewModelScope.launch {
-            if (query.isBlank()) {
-                val footprints = footprintRepository.getAllFootprintsOnce()
-                _state.update { it.copy(footprints = footprints) }
-            } else {
-                footprintRepository.searchFootprints(query).firstOrNull()?.let { footprints ->
-                    _state.update { it.copy(footprints = footprints) }
+            combine(
+                footprintRepository.getAllFootprints(),
+                _searchQuery
+            ) { allFootprints, query ->
+                val stats = computeStats(allFootprints)
+                val filtered = if (query.isBlank()) {
+                    allFootprints
+                } else {
+                    allFootprints.filter {
+                        it.adminName.contains(query, ignoreCase = true) ||
+                            (it.note?.contains(query, ignoreCase = true) == true)
+                    }
                 }
+                ListState(
+                    isLoading = false,
+                    searchQuery = query,
+                    footprints = filtered,
+                    totalCount = allFootprints.size,
+                    statistics = stats
+                )
+            }.collect { next ->
+                _state.value = next
             }
         }
     }
 
-    /**
-     * 删除足迹
-     */
-    private fun deleteFootprint(footprint: Footprint) {
+    fun onSearchQueryChange(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun deleteFootprint(footprint: Footprint) {
         viewModelScope.launch {
-            _state.update { it.copy(isLoading = true) }
+            footprintRepository.deleteFootprint(footprint)
+        }
+    }
+
+    private fun computeStats(footprints: List<Footprint>): Map<AdminLevel, Int> {
+        val provs = HashSet<String>()
+        val cities = HashSet<String>()
+        val counties = HashSet<String>()
+
+        for (fp in footprints) {
             try {
-                footprintRepository.deleteFootprint(footprint)
-                loadStatistics()
-            } catch (e: Exception) {
-                _state.update { it.copy(error = e.message, isLoading = false) }
+                val ac = AdminCode.fromString(fp.adminCode)
+                when (ac.getLevel()) {
+                    AdminLevel.COUNTY -> {
+                        counties.add(ac.fullCode)
+                        cities.add(ac.cityFullCode)
+                        provs.add(ac.provinceFullCode)
+                    }
+                    AdminLevel.CITY -> {
+                        cities.add(ac.cityFullCode)
+                        provs.add(ac.provinceFullCode)
+                    }
+                    AdminLevel.PROVINCE -> {
+                        provs.add(ac.provinceFullCode)
+                    }
+                }
+            } catch (_: Exception) {
+                // ignore malformed legacy row
             }
         }
+
+        return mapOf(
+            AdminLevel.PROVINCE to provs.size,
+            AdminLevel.CITY to cities.size,
+            AdminLevel.COUNTY to counties.size
+        )
     }
 }
 
-/**
- * 列表状态
- */
 data class ListState(
     val isLoading: Boolean = true,
+    val searchQuery: String = "",
     val footprints: List<Footprint> = emptyList(),
-    val statistics: Map<AdminLevel, Int> = emptyMap(),
-    val error: String? = null
+    val totalCount: Int = 0,
+    val statistics: Map<AdminLevel, Int> = emptyMap()
 )
-
-/**
- * 列表意图
- */
-sealed class ListIntent {
-    data class Search(val query: String) : ListIntent()
-    data class DeleteFootprint(val footprint: Footprint) : ListIntent()
-    object Refresh : ListIntent()
-}

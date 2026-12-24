@@ -1,9 +1,8 @@
 package com.example.tracemap.domain.model
 
 /**
- * 行政区划编码
- * 格式: 156 + 省级(2位) + 市级(2位) + 县级(2位) + 填充(3位) = 15位
- * 但数据库和GeoJSON中使用12位格式: 156 + 省级(2位) + 市级(2位) + 县级(2位) + 填充(3位)
+ * 行政区划编码（统一规范化为 9 位标准格式: 156 + 2位省 + 2位市 + 2位县）
+ * 兼容历史 12 位编码（如 156440106000 -> 156440106）和 6 位国内编码（如 450321 -> 156450321）。
  */
 data class AdminCode(
     val countryCode: String = "156",
@@ -12,39 +11,23 @@ data class AdminCode(
     val countyCode: String = "00"
 ) {
     /**
-     * 完整的12位编码，与数据库和GeoJSON中的格式一致
-     * 格式: 156 + 省级(2位) + 市级(2位) + 县级(2位) + 填充(3位0)
-     * 例如: 156440106000 (广东省广州市天河区)
+     * 标准 9 位编码: 156450321
      */
     val fullCode: String
-        get() = String.format("%s%02d%02d%02d000", countryCode, provinceCode.toInt(), cityCode.toInt(), countyCode.toInt())
+        get() = "${countryCode}${provinceCode.padStart(2, '0').take(2)}${cityCode.padStart(2, '0').take(2)}${countyCode.padStart(2, '0').take(2)}"
 
-    /**
-     * 省级完整编码 (12位)
-     * 例如: 156440000000 (广东省)
-     */
     val provinceFullCode: String
-        get() = String.format("%s%02d00000000", countryCode, provinceCode.toInt())
+        get() = "${countryCode}${provinceCode.padStart(2, '0').take(2)}0000"
 
-    /**
-     * 市级完整编码 (12位)
-     * 例如: 156440100000 (广州市)
-     */
     val cityFullCode: String
-        get() = String.format("%s%02d%02d00000", countryCode, provinceCode.toInt(), cityCode.toInt())
+        get() = "${countryCode}${provinceCode.padStart(2, '0').take(2)}${cityCode.padStart(2, '0').take(2)}00"
 
-    /**
-     * 获取父级编码
-     */
     fun parentCode(): AdminCode? = when {
-        countyCode != "00" -> copy(cityCode = cityCode, countyCode = "00")
+        countyCode != "00" -> copy(countyCode = "00")
         cityCode != "00" -> copy(cityCode = "00", countyCode = "00")
         else -> null
     }
 
-    /**
-     * 获取行政级别
-     */
     fun getLevel(): AdminLevel = when {
         cityCode == "00" && countyCode == "00" -> AdminLevel.PROVINCE
         countyCode == "00" -> AdminLevel.CITY
@@ -52,26 +35,28 @@ data class AdminCode(
     }
 
     companion object {
-        fun fromString(code: String): AdminCode {
-            require(code.length >= 9) { "Admin code must be at least 9 characters" }
-            // 支持12位和9位格式
-            return if (code.length >= 12) {
-                // 12位格式: 156440106000
-                AdminCode(
-                    countryCode = code.substring(0, 3),
-                    provinceCode = code.substring(3, 5),
-                    cityCode = code.substring(5, 7),
-                    countyCode = code.substring(7, 9)
-                )
-            } else {
-                // 9位格式: 156440106
-                AdminCode(
-                    countryCode = code.substring(0, 3),
-                    provinceCode = code.substring(3, 5),
-                    cityCode = code.substring(5, 7),
-                    countyCode = code.substring(7, 9)
-                )
+        fun normalizeCode(raw: String): String {
+            val digits = raw.trim().replace("\"", "").filter { it.isDigit() }
+            if (digits.isEmpty()) return ""
+            return when {
+                digits.startsWith("156") && digits.length >= 9 -> digits.substring(0, 9)
+                digits.startsWith("156") && digits.length == 6 -> digits + "000"
+                digits.startsWith("156") -> digits.padEnd(9, '0').take(9)
+                digits.length == 6 -> "156$digits"
+                digits.length >= 9 -> digits.substring(0, 9)
+                else -> "156${digits.padEnd(6, '0').take(6)}"
             }
+        }
+
+        fun fromString(code: String): AdminCode {
+            val norm = normalizeCode(code)
+            require(norm.length == 9) { "Admin code cannot be normalized: $code" }
+            return AdminCode(
+                countryCode = norm.substring(0, 3),
+                provinceCode = norm.substring(3, 5),
+                cityCode = norm.substring(5, 7),
+                countyCode = norm.substring(7, 9)
+            )
         }
     }
 }

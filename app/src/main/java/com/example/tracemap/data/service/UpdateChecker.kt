@@ -15,7 +15,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * 应用更新检查服务
+ * 应用更新检查服务（修复语义版本比较：1.1 与 v1.1 正确识别为已是最新）
  */
 @Singleton
 class UpdateChecker @Inject constructor(
@@ -36,9 +36,6 @@ class UpdateChecker @Inject constructor(
             "https://api.github.com/repos/xnbx2012/PeterTraceMap/releases/latest"
     }
 
-    /**
-     * 获取当前应用版本
-     */
     fun getCurrentVersion(): AppVersion {
         val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
         val versionCode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
@@ -47,14 +44,10 @@ class UpdateChecker @Inject constructor(
             @Suppress("DEPRECATION")
             packageInfo.versionCode
         }
-        val versionName = packageInfo.versionName ?: "1.0"
+        val versionName = packageInfo.versionName ?: "2.0"
         return AppVersion(versionCode, versionName)
     }
 
-    /**
-     * 检查是否有新版本
-     * @return 如果有新版本返回 GitHubRelease 信息，否则返回 null
-     */
     suspend fun checkForUpdate(): Result<GitHubRelease?> = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder()
@@ -62,65 +55,56 @@ class UpdateChecker @Inject constructor(
                 .header("Accept", "application/vnd.github.v3+json")
                 .build()
 
-            val response = client.newCall(request).execute()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(
+                        IOException("检查更新失败 (HTTP ${response.code})")
+                    )
+                }
 
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(
-                    IOException("Failed to check for update: ${response.code}")
-                )
+                val body = response.body?.string()
+                if (body.isNullOrBlank()) {
+                    return@withContext Result.failure(
+                        IOException("服务器返回为空")
+                    )
+                }
+
+                val release = json.decodeFromString<GitHubRelease>(body)
+                if (release.isPrerelease) {
+                    return@withContext Result.success(null)
+                }
+
+                val latestVersion = AppVersion.fromTag(release.tagName)
+                    ?: return@withContext Result.failure(
+                        IOException("无法解析版本号: ${release.tagName}")
+                    )
+
+                val currentVersion = getCurrentVersion()
+                if (latestVersion.isNewerThan(currentVersion)) {
+                    Result.success(release)
+                } else {
+                    Result.success(null)
+                }
             }
-
-            val body = response.body?.string()
-            if (body.isNullOrBlank()) {
-                return@withContext Result.failure(
-                    IOException("Empty response from GitHub API")
-                )
-            }
-
-            val release = json.decodeFromString<GitHubRelease>(body)
-
-            // 跳过预发布版本
-            if (release.isPrerelease) {
-                return@withContext Result.success(null)
-            }
-
-            // 解析最新版本
-            val latestVersion = AppVersion.fromTag(release.tagName)
-                ?: return@withContext Result.failure(
-                    IOException("Failed to parse version: ${release.tagName}")
-                )
-
-            // 比较版本
-            val currentVersion = getCurrentVersion()
-            if (latestVersion.isNewerThan(currentVersion)) {
-                return@withContext Result.success(release)
-            }
-
-            // 没有新版本
-            Result.success(null)
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
-    /**
-     * 获取 APK 下载链接（优先选择 debug APK）
-     */
-    fun getApkDownloadUrl(release: GitHubRelease): String? {
-        // 优先查找 app-debug.apk
+    fun getApkDownloadUrl(release: GitHubRelease): String {
         val debugApk = release.assets.find {
             it.name.equals("app-debug.apk", ignoreCase = true)
         }
+        if (debugApk != null) return debugApk.browserDownloadUrl
 
-        if (debugApk != null) {
-            return debugApk.browserDownloadUrl
+        val signedApk = release.assets.find {
+            it.name.endsWith(".apk", ignoreCase = true) && !it.name.contains("unsigned", ignoreCase = true)
         }
+        if (signedApk != null) return signedApk.browserDownloadUrl
 
-        // 查找任何 .apk 文件
         val anyApk = release.assets.find {
             it.name.endsWith(".apk", ignoreCase = true)
         }
-
         return anyApk?.browserDownloadUrl ?: release.htmlUrl
     }
 }

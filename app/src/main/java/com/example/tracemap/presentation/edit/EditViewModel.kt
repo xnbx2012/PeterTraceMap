@@ -2,95 +2,64 @@ package com.example.tracemap.presentation.edit
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.tracemap.domain.model.AdminLevel
 import com.example.tracemap.domain.model.Footprint
+import com.example.tracemap.domain.model.PlaceSearchItem
 import com.example.tracemap.domain.repository.FootprintRepository
+import com.example.tracemap.domain.repository.MapRepository
+import com.example.tracemap.domain.service.PlaceSearchEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
- * 编辑 ViewModel
+ * 添加/编辑足迹 ViewModel：
+ * 内置全量省/市/县实时搜索自动补全（单框输入“桂林”自动填省市，输入“阳朔”自动填省市县）。
  */
 @HiltViewModel
 class EditViewModel @Inject constructor(
-    private val footprintRepository: FootprintRepository
+    private val footprintRepository: FootprintRepository,
+    private val mapRepository: MapRepository
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(EditState())
-    val state: StateFlow<EditState> = _state.asStateFlow()
+    private val _allPlaces = MutableStateFlow<List<PlaceSearchItem>>(emptyList())
+    private val _popularPlaces = MutableStateFlow<List<PlaceSearchItem>>(emptyList())
+    val popularPlaces: StateFlow<List<PlaceSearchItem>> = _popularPlaces.asStateFlow()
 
-    /**
-     * 添加足迹
-     */
-    fun addFootprint(footprint: Footprint) {
+    init {
         viewModelScope.launch {
-            _state.value = _state.value.copy(isLoading = true)
-            try {
-                footprintRepository.insertFootprint(footprint)
-                _state.value = _state.value.copy(isLoading = false, isSuccess = true)
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(
-                    isLoading = false,
-                    error = e.message
-                )
-            }
+            val items = mapRepository.getPlaceSearchItems()
+            _allPlaces.value = items
+            _popularPlaces.value = PlaceSearchEngine.popularPlaces(items)
         }
     }
 
-    /**
-     * 更新足迹
-     */
-    fun updateFootprint(footprint: Footprint) {
-        viewModelScope.launch {
-            _state.value = _state.value.copy(isLoading = true)
-            try {
-                footprintRepository.updateFootprint(footprint)
-                _state.value = _state.value.copy(isLoading = false, isSuccess = true)
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(
-                    isLoading = false,
-                    error = e.message
-                )
+    suspend fun searchPlaces(query: String): List<PlaceSearchItem> {
+        val items = _allPlaces.value.ifEmpty {
+            mapRepository.getPlaceSearchItems().also {
+                _allPlaces.value = it
+                _popularPlaces.value = PlaceSearchEngine.popularPlaces(it)
             }
+        }
+        return withContext(Dispatchers.Default) {
+            PlaceSearchEngine.search(items, query, limit = 30)
         }
     }
 
-    /**
-     * 删除足迹
-     */
-    fun deleteFootprint(footprint: Footprint) {
-        viewModelScope.launch {
-            _state.value = _state.value.copy(isLoading = true)
-            try {
-                footprintRepository.deleteFootprint(footprint)
-                _state.value = _state.value.copy(isLoading = false, isDeleted = true)
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(
-                    isLoading = false,
-                    error = e.message
-                )
-            }
-        }
+    suspend fun addFootprint(footprint: Footprint): Result<Long> = runCatching {
+        footprintRepository.insertFootprint(footprint)
     }
 
-    /**
-     * 重置状态
-     */
-    fun resetState() {
-        _state.value = EditState()
+    suspend fun updateFootprint(footprint: Footprint): Result<Unit> = runCatching {
+        footprintRepository.updateFootprint(footprint)
+    }
+
+    suspend fun deleteFootprint(footprint: Footprint): Result<Unit> = runCatching {
+        footprintRepository.deleteFootprint(footprint)
     }
 }
-
-/**
- * 编辑状态
- */
-data class EditState(
-    val isLoading: Boolean = false,
-    val isSuccess: Boolean = false,
-    val isDeleted: Boolean = false,
-    val error: String? = null
-)

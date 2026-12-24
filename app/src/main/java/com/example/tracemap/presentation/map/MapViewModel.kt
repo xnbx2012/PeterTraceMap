@@ -2,597 +2,251 @@ package com.example.tracemap.presentation.map
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.tracemap.data.asset.GeometrySimplifier
-import com.example.tracemap.domain.model.AdminCode
+import com.example.tracemap.data.preferences.MapColorMode
+import com.example.tracemap.data.preferences.UserPreferencesRepository
 import com.example.tracemap.domain.model.AdminLevel
-import com.example.tracemap.domain.model.Bounds
-import com.example.tracemap.domain.model.MapTransform
+import com.example.tracemap.domain.model.Footprint
+import com.example.tracemap.domain.model.MapFeatureData
+import com.example.tracemap.domain.model.OverallStats
+import com.example.tracemap.domain.model.PlaceSearchItem
+import com.example.tracemap.domain.model.RegionHeatInfo
 import com.example.tracemap.domain.repository.FootprintRepository
 import com.example.tracemap.domain.repository.MapRepository
+import com.example.tracemap.domain.service.ChoroplethCalculator
+import com.example.tracemap.domain.service.RegionMeta
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
- * 地图 ViewModel - MVI架构
- * 添加了全面的异常处理
+ * 地图 ViewModel：
+ * - 不保存高频缩放/平移坐标（由 MapViewportController 在 draw 阶段直驱，零重组）
+ * - 实时监听足迹数据库、标注开关、着色模式变化，自动刷新热力图
+ * - 切换省/市/县级别时绝不重置缩放和显示范围，也绝不显示黑屏/整页菊花
  */
 @HiltViewModel
 class MapViewModel @Inject constructor(
     private val mapRepository: MapRepository,
-    private val footprintRepository: FootprintRepository
+    private val footprintRepository: FootprintRepository,
+    private val prefs: UserPreferencesRepository
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(MapState())
-    val state: StateFlow<MapState> = _state.asStateFlow()
+    private val _state = MutableStateFlow(MapUiState())
+    val state: StateFlow<MapUiState> = _state.asStateFlow()
 
-    private val _effect = MutableSharedFlow<MapEffect>()
-    val effect: SharedFlow<MapEffect> = _effect.asSharedFlow()
+    private var allLevelsLoaded = false
+    private var provinceMetas: List<RegionMeta> = emptyList()
+    private var cityMetas: List<RegionMeta> = emptyList()
+    private var countyMetas: List<RegionMeta> = emptyList()
 
-    private var currentAdminCode: AdminCode = AdminCode(provinceCode = "00")
+    private var latestFootprints: List<Footprint> = emptyList()
 
     init {
-        try {
-            loadProvinceLevel()
-        } catch (e: Exception) {
-            handleError(e, "初始化地图")
-        }
+        loadMapsAndObserve()
     }
 
-    /**
-     * 处理意图
-     */
-    fun handleIntent(intent: MapIntent) {
-        try {
-            when (intent) {
-                is MapIntent.LoadData -> loadData(intent.level, intent.adminCode)
-                is MapIntent.Transform -> handleTransform(intent.transform)
-                is MapIntent.Tap -> handleTap(intent.position)
-                is MapIntent.DoubleTap -> handleDoubleTap(intent.position)
-                is MapIntent.SelectFeature -> handleSelectFeature(intent.adminCode)
-                is MapIntent.AddFootprint -> showAddFootprintDialog(intent.adminCode, intent.name)
-                is MapIntent.RefreshVisitedCodes -> refreshVisitedCodes()
-                is MapIntent.ZoomIn -> zoomIn()
-                is MapIntent.ZoomOut -> zoomOut()
-                is MapIntent.ResetView -> resetView()
-                is MapIntent.NavigateUp -> navigateUp()
-            }
-        } catch (e: Exception) {
-            handleError(e, "处理操作: ${intent.javaClass.simpleName}")
-        }
-    }
-
-    /**
-     * 加载省级数据
-     */
-    private fun loadProvinceLevel() {
+    private fun loadMapsAndObserve() {
         viewModelScope.launch {
             try {
-                _state.update { it.copy(isLoading = true, error = null) }
-                currentAdminCode = AdminCode(provinceCode = "00")
-
-                val visitedCodes = try {
-                    footprintRepository.getVisitedAdminCodes()
-                } catch (e: Exception) {
-                    emitError("获取已访问区域失败: ${e.message}")
-                    emptySet()
-                }
-
-                mapRepository.loadFeatures(AdminLevel.PROVINCE)
-                    .onSuccess { features ->
-                        try {
-                            val renderFeatures = createRenderFeatures(features, AdminLevel.PROVINCE, visitedCodes)
-                            _state.update {
-                                it.copy(
-                                    isLoading = false,
-                                    level = AdminLevel.PROVINCE,
-                                    features = renderFeatures,
-                                    visitedCodes = visitedCodes,
-                                    transform = MapTransform.IDENTITY,
-                                    error = null
-                                )
-                            }
-                        } catch (e: Exception) {
-                            handleError(e, "创建省级地图特性")
-                        }
-                    }
-                    .onFailure { error ->
-                        handleError(error, "加载省级地图数据")
-                    }
-            } catch (e: Exception) {
-                handleError(e, "加载省级数据")
-            }
-        }
-    }
-
-    /**
-     * 加载指定级别的数据
-     */
-    private fun loadData(level: AdminLevel, adminCode: AdminCode?) {
-        viewModelScope.launch {
-            try {
-                _state.update { it.copy(isLoading = true, error = null) }
-                adminCode?.let { currentAdminCode = it }
-
-                val visitedCodes = try {
-                    footprintRepository.getVisitedAdminCodes()
-                } catch (e: Exception) {
-                    emitError("获取已访问区域失败: ${e.message}")
-                    emptySet()
-                }
-
-                val result = try {
-                    when (level) {
-                        AdminLevel.PROVINCE -> {
-                            // 重置adminCode为默认值
-                            currentAdminCode = AdminCode(provinceCode = "00")
-                            mapRepository.loadFeatures(AdminLevel.PROVINCE)
-                        }
-                        AdminLevel.CITY -> {
-                            // 如果有省份上下文，加载该省的城市；否则加载所有城市
-                            if (currentAdminCode.provinceCode != "00") {
-                                mapRepository.loadCityFeatures(currentAdminCode.provinceCode)
-                            } else {
-                                // 加载所有市级数据
-                                currentAdminCode = AdminCode(provinceCode = "00")
-                                mapRepository.loadFeatures(AdminLevel.CITY)
-                            }
-                        }
-                        AdminLevel.COUNTY -> {
-                            // 如果有省市上下文，加载该市的县；否则加载所有县
-                            if (currentAdminCode.provinceCode != "00" && currentAdminCode.cityCode != "00") {
-                                mapRepository.loadCountyFeatures(
-                                    currentAdminCode.provinceCode,
-                                    currentAdminCode.cityCode
-                                )
-                            } else {
-                                // 加载所有县级数据
-                                currentAdminCode = AdminCode(provinceCode = "00")
-                                mapRepository.loadFeatures(AdminLevel.COUNTY)
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    handleError(e, "加载${level.displayName}数据")
-                    return@launch
-                }
-
-                result.onSuccess { features ->
-                    try {
-                        val renderFeatures = createRenderFeatures(features, level, visitedCodes)
-                        _state.update {
-                            it.copy(
-                                isLoading = false,
-                                level = level,
-                                features = renderFeatures,
-                                visitedCodes = visitedCodes,
-                                transform = MapTransform.IDENTITY,
-                                error = null
-                            )
-                        }
-                    } catch (e: Exception) {
-                        handleError(e, "创建${level.displayName}地图特性")
-                    }
-                }.onFailure { error ->
-                    handleError(error, "加载${level.displayName}数据")
-                }
-            } catch (e: Exception) {
-                handleError(e, "加载数据")
-            }
-        }
-    }
-
-    /**
-     * 创建渲染特性
-     */
-    private fun createRenderFeatures(
-        features: List<com.example.tracemap.domain.model.Feature>,
-        level: AdminLevel,
-        visitedCodes: Set<String>
-    ): List<com.example.tracemap.domain.model.RenderFeature> {
-        return try {
-            val tolerance = GeometrySimplifier.getToleranceForScale(1f)
-
-            // 调试：打印前5个 features 的 adminCode
-            features.take(5).forEach { feature ->
-                val adminCode = feature.getAdminCode()
-                android.util.Log.d("MapViewModel", "Feature: ${feature.getName()}, adminCode: $adminCode, length: ${adminCode.length}")
-            }
-
-            // 调试：打印 visitedCodes
-            android.util.Log.d("MapViewModel", "Visited codes: $visitedCodes")
-
-            features.mapNotNull { feature ->
-                try {
-                    val adminCode = feature.getAdminCode()
-                    val isVisited = checkIfVisited(adminCode, visitedCodes)
-                    android.util.Log.d("MapViewModel", "Feature ${feature.getName()}: adminCode=$adminCode, isVisited=$isVisited")
-                    com.example.tracemap.domain.model.RenderFeature.fromFeature(
-                        feature,
-                        level,
-                        tolerance,
-                        isVisited
-                    )
-                } catch (e: Exception) {
-                    android.util.Log.e("MapViewModel", "Error creating render feature: ${e.message}")
-                    // 单个特性失败不影响其他特性
-                    null
-                }
-            }
-        } catch (e: Exception) {
-            throw Exception("创建渲染特性失败: ${e.message}", e)
-        }
-    }
-
-    /**
-     * 检查是否已访问（包括父级和子级访问）
-     *
-     * 规则：
-     * 1. 如果当前区域本身已访问，返回 true
-     * 2. 如果父级区域已访问，返回 true（例如：查看广东省时，如果已访问天河区，则广东省也算已访问）
-     * 3. 如果子级区域已访问，返回 true（例如：查看广东省时，如果已访问天河区，则广东省也算已访问）
-     */
-    private fun checkIfVisited(adminCode: String, visitedCodes: Set<String>): Boolean {
-        return try {
-            if (visitedCodes.contains(adminCode)) return true
-
-            val code = AdminCode.fromString(adminCode)
-
-            // 检查父级是否已访问
-            val parentCode = code.parentCode()
-            if (parentCode != null && visitedCodes.contains(parentCode.fullCode)) return true
-
-            // 检查子级是否已访问
-            // 根据当前级别，检查是否有任何子级编码在 visitedCodes 中
-            return when (code.getLevel()) {
-                AdminLevel.PROVINCE -> {
-                    // 检查是否有任何市级或区县级足迹属于此省份
-                    val provincePrefix = code.provinceFullCode // 156440000000
-                    visitedCodes.any { visitedCode ->
-                        visitedCode.startsWith(code.countryCode + code.provinceCode) &&
-                        visitedCode != provincePrefix
-                    }
-                }
-                AdminLevel.CITY -> {
-                    // 检查是否有任何区县级足迹属于此城市
-                    val cityPrefix = code.cityFullCode // 156440100000
-                    visitedCodes.any { visitedCode ->
-                        visitedCode.startsWith(code.countryCode + code.provinceCode + code.cityCode) &&
-                        visitedCode != cityPrefix
-                    }
-                }
-                AdminLevel.COUNTY -> {
-                    // 县级没有子级，返回 false
-                    false
-                }
-            }
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    /**
-     * 处理变换
-     */
-    private fun handleTransform(transform: MapTransform) {
-        try {
-            _state.update { it.copy(transform = transform) }
-        } catch (e: Exception) {
-            handleError(e, "更新地图视图")
-        }
-    }
-
-    /**
-     * 处理点击
-     */
-    private fun handleTap(position: Offset) {
-        try {
-            val state = _state.value
-            val feature = findFeatureAtPosition(state, position)
-            feature?.let {
-                val isSelected = state.selectedFeature?.adminCode == it.adminCode
-
-                if (isSelected) {
-                    _state.update { s ->
-                        s.copy(selectedFeature = null, selectedFootprintCount = 0)
-                    }
-                } else {
-                    viewModelScope.launch {
-                        val count = try {
-                            footprintRepository.getFootprintCountByRegion(it.adminCode)
-                        } catch (e: Exception) {
-                            0
-                        }
-                        _state.update { s ->
-                            s.copy(selectedFeature = it, selectedFootprintCount = count)
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            handleError(e, "处理地图点击")
-        }
-    }
-
-    /**
-     * 处理选择特性（通过adminCode）
-     */
-    private fun handleSelectFeature(adminCode: String) {
-        viewModelScope.launch {
-            try {
-                val state = _state.value
-
-                // 空adminCode表示取消选择
-                if (adminCode.isEmpty()) {
-                    _state.update { s ->
-                        s.copy(selectedFeature = null, selectedFootprintCount = 0)
-                    }
-                    return@launch
-                }
-
-                val feature = state.features.find { it.adminCode == adminCode }
-
-                feature?.let {
-                    val isSelected = state.selectedFeature?.adminCode == adminCode
-
-                    if (isSelected) {
-                        _state.update { s ->
-                            s.copy(selectedFeature = null, selectedFootprintCount = 0)
-                        }
-                    } else {
-                        val count = try {
-                            footprintRepository.getFootprintCountByRegion(adminCode)
-                        } catch (e: Exception) {
-                            0
-                        }
-                        _state.update { s ->
-                            s.copy(selectedFeature = it, selectedFootprintCount = count)
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                handleError(e, "选择地图特性")
-            }
-        }
-    }
-
-    /**
-     * 处理双击
-     */
-    private fun handleDoubleTap(position: Offset) {
-        try {
-            val state = _state.value
-            val feature = findFeatureAtPosition(state, position)
-            feature?.let {
-                // 导航到下一级
-                when (state.level) {
-                    AdminLevel.PROVINCE -> {
-                        val code = AdminCode.fromString(it.adminCode)
-                        loadData(AdminLevel.CITY, code)
-                    }
-                    AdminLevel.CITY -> {
-                        val code = AdminCode.fromString(it.adminCode)
-                        loadData(AdminLevel.COUNTY, code)
-                    }
-                    AdminLevel.COUNTY -> {
-                        // 显示添加足迹对话框
-                        showAddFootprintDialog(it.adminCode, it.name)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            handleError(e, "处理地图双击")
-        }
-    }
-
-    /**
-     * 在指定位置查找特性
-     */
-    private fun findFeatureAtPosition(
-        state: MapState,
-        position: Offset
-    ): com.example.tracemap.domain.model.RenderFeature? {
-        return try {
-            // 简单的点在多边形内检测
-            for (feature in state.features) {
-                if (isPointInFeature(position, feature, state)) {
-                    return feature
-                }
-            }
-            null
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    /**
-     * 检查点是否在特性内
-     */
-    private fun isPointInFeature(
-        position: Offset,
-        feature: com.example.tracemap.domain.model.RenderFeature,
-        state: MapState
-    ): Boolean {
-        return try {
-            // 简化版：只检查边界框
-            // 实际实现应该使用射线法进行精确检测
-            true
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    /**
-     * 显示添加足迹对话框
-     */
-    private fun showAddFootprintDialog(adminCode: String, name: String) {
-        viewModelScope.launch {
-            try {
-                _effect.emit(MapEffect.ShowAddFootprintDialog(adminCode, name))
-            } catch (e: Exception) {
-                handleError(e, "显示添加足迹对话框")
-            }
-        }
-    }
-
-    /**
-     * 刷新已访问编码
-     */
-    private fun refreshVisitedCodes() {
-        viewModelScope.launch {
-            try {
-                val visitedCodes = footprintRepository.getVisitedAdminCodes()
-                _state.update { state ->
-                    state.copy(
-                        visitedCodes = visitedCodes,
-                        features = state.features.map { feature ->
-                            val isVisited = checkIfVisited(feature.adminCode, visitedCodes)
-                            feature.copy(isVisited = isVisited)
-                        }
+                // 1) Load province first for instant first frame (~5ms)
+                val provs = mapRepository.getFeatures(AdminLevel.PROVINCE)
+                provinceMetas = provs.map { it.toMeta() }
+                _state.update {
+                    it.copy(
+                        isInitializing = false,
+                        provinceOverlays = provs,
+                        currentFeatures = provs,
+                        dataVersion = it.dataVersion + 1
                     )
                 }
+
+                // 2) Load city & county in parallel without blocking UI
+                val cities = mapRepository.getFeatures(AdminLevel.CITY)
+                val counties = mapRepository.getFeatures(AdminLevel.COUNTY)
+                cityMetas = cities.map { it.toMeta() }
+                countyMetas = counties.map { it.toMeta() }
+                allLevelsLoaded = true
+
+                // Recompute accurate county-level coverage & refresh current level if user already switched
+                val currLevel = _state.value.level
+                val currFeatures = when (currLevel) {
+                    AdminLevel.PROVINCE -> provs
+                    AdminLevel.CITY -> cities
+                    AdminLevel.COUNTY -> counties
+                }
+                recomputeHeatAndApply(
+                    footprints = latestFootprints,
+                    colorMode = prefs.mapColorMode.value,
+                    featuresOverride = currFeatures
+                )
+
+                // 3) Warm up search index & spatial hit-test grids in background
+                launch(Dispatchers.Default) {
+                    mapRepository.preloadAllLevels()
+                }
             } catch (e: Exception) {
-                handleError(e, "刷新已访问区域")
+                _state.update {
+                    it.copy(
+                        isInitializing = false,
+                        error = e.message ?: "地图数据加载失败"
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            combine(
+                footprintRepository.getAllFootprints(),
+                prefs.showMapLabels,
+                prefs.mapColorMode
+            ) { footprints, showLabels, colorMode ->
+                Triple(footprints, showLabels, colorMode)
+            }.collect { (footprints, showLabels, colorMode) ->
+                latestFootprints = footprints
+                _state.update { it.copy(showLabels = showLabels, colorMode = colorMode) }
+                if (provinceMetas.isNotEmpty()) {
+                    recomputeHeatAndApply(footprints, colorMode)
+                }
             }
         }
     }
 
-    /**
-     * 放大
-     */
-    private fun zoomIn() {
-        try {
-            _state.update { state ->
-                state.copy(
-                    transform = state.transform.withScale(
-                        (state.transform.scale * 1.5f).coerceIn(0.5f, 20f)
-                    )
+    private suspend fun recomputeHeatAndApply(
+        footprints: List<Footprint>,
+        colorMode: MapColorMode,
+        featuresOverride: List<MapFeatureData>? = null
+    ) {
+        val calcResult = withContext(Dispatchers.Default) {
+            ChoroplethCalculator.calculate(
+                footprints = footprints,
+                provinceMetas = provinceMetas,
+                cityMetas = cityMetas,
+                countyMetas = countyMetas,
+                colorMode = colorMode
+            )
+        }
+        _state.update { s ->
+            val updatedSelected = s.selectedFeature?.let { sel ->
+                sel
+            }
+            s.copy(
+                currentFeatures = featuresOverride ?: s.currentFeatures,
+                heatByCode = calcResult.heatByCode,
+                overallStats = calcResult.overallStats,
+                maxVisitCount = calcResult.maxVisitCount,
+                selectedFeature = updatedSelected,
+                selectedHeatInfo = updatedSelected?.let { calcResult.heatByCode[it.adminCode] },
+                dataVersion = s.dataVersion + 1
+            )
+        }
+    }
+
+    fun switchLevel(level: AdminLevel) {
+        if (_state.value.level == level) return
+        viewModelScope.launch {
+            val cached = mapRepository.getCachedFeatures(level)
+            val features = cached ?: mapRepository.getFeatures(level)
+            if (level == AdminLevel.CITY && cityMetas.isEmpty()) {
+                cityMetas = features.map { it.toMeta() }
+            }
+            if (level == AdminLevel.COUNTY && countyMetas.isEmpty()) {
+                countyMetas = features.map { it.toMeta() }
+            }
+            _state.update { s ->
+                s.copy(
+                    level = level,
+                    currentFeatures = features,
+                    selectedFeature = null,
+                    selectedHeatInfo = null,
+                    selectedDisplayPath = "",
+                    dataVersion = s.dataVersion + 1
                 )
             }
-        } catch (e: Exception) {
-            handleError(e, "放大地图")
         }
     }
 
-    /**
-     * 缩小
-     */
-    private fun zoomOut() {
-        try {
-            _state.update { state ->
-                state.copy(
-                    transform = state.transform.withScale(
-                        (state.transform.scale / 1.5f).coerceIn(0.5f, 20f)
-                    )
-                )
-            }
-        } catch (e: Exception) {
-            handleError(e, "缩小地图")
-        }
+    fun toggleLabels() {
+        prefs.setShowMapLabels(!prefs.showMapLabels.value)
     }
 
-    /**
-     * 重置视图
-     */
-    private fun resetView() {
-        try {
-            _state.update { it.copy(transform = MapTransform.IDENTITY) }
-        } catch (e: Exception) {
-            handleError(e, "重置视图")
-        }
-    }
-
-    /**
-     * 向上导航
-     */
-    private fun navigateUp() {
-        try {
-            when (_state.value.level) {
-                AdminLevel.COUNTY -> loadData(AdminLevel.CITY, currentAdminCode.parentCode())
-                AdminLevel.CITY -> loadData(AdminLevel.PROVINCE, currentAdminCode.parentCode())
-                AdminLevel.PROVINCE -> {
-                    // 已经在顶级，不操作
-                }
-            }
-        } catch (e: Exception) {
-            handleError(e, "返回上一级")
-        }
-    }
-
-    /**
-     * 处理错误
-     */
-    private fun handleError(error: Throwable, context: String = "") {
-        val message = if (context.isNotEmpty()) {
-            "$context: ${error.message ?: "未知错误"}"
+    fun toggleColorMode() {
+        val next = if (prefs.mapColorMode.value == MapColorMode.COVERAGE) {
+            MapColorMode.FREQUENCY
         } else {
-            error.message ?: "发生未知错误"
+            MapColorMode.COVERAGE
         }
+        prefs.setMapColorMode(next)
+    }
 
+    fun onTapWorldPoint(worldX: Float, worldY: Float) {
         viewModelScope.launch {
-            try {
-                _effect.emit(MapEffect.ShowError(message))
-            } catch (e: Exception) {
-                // 忽略发射失败
+            val level = _state.value.level
+            val hit = mapRepository.findFeatureAtWorldPoint(level, worldX, worldY)
+            if (hit == null || hit.adminCode == _state.value.selectedFeature?.adminCode) {
+                clearSelection()
+                return@launch
+            }
+            val displayPath = mapRepository.getDisplayPathForCode(hit.adminCode) ?: hit.name
+            val heat = _state.value.heatByCode[hit.adminCode]
+            _state.update {
+                it.copy(
+                    selectedFeature = hit,
+                    selectedHeatInfo = heat,
+                    selectedDisplayPath = displayPath
+                )
             }
         }
-
-        _state.update { it.copy(error = message) }
     }
 
-    /**
-     * 发送错误消息（不更新状态）
-     */
-    private suspend fun emitError(message: String) {
-        try {
-            _effect.emit(MapEffect.ShowError(message))
-        } catch (e: Exception) {
-            // 忽略发射失败
+    fun clearSelection() {
+        _state.update {
+            it.copy(
+                selectedFeature = null,
+                selectedHeatInfo = null,
+                selectedDisplayPath = ""
+            )
         }
     }
+
+    suspend fun getPlaceSearchItemForSelected(): PlaceSearchItem? {
+        val sel = _state.value.selectedFeature ?: return null
+        val items = mapRepository.getPlaceSearchItems()
+        return items.firstOrNull { it.adminCode == sel.adminCode }
+    }
+
+    fun clearError() {
+        _state.update { it.copy(error = null) }
+    }
+
+    private fun MapFeatureData.toMeta(): RegionMeta = RegionMeta(
+        adminCode = adminCode,
+        level = level,
+        parentProvinceCode = parentProvinceCode,
+        parentCityCode = parentCityCode,
+        totalChildCounties = totalChildCounties
+    )
 }
 
-/**
- * 地图状态
- */
-data class MapState(
-    val isLoading: Boolean = true,
+data class MapUiState(
+    val isInitializing: Boolean = true,
     val level: AdminLevel = AdminLevel.PROVINCE,
-    val transform: MapTransform = MapTransform.IDENTITY,
-    val features: List<com.example.tracemap.domain.model.RenderFeature> = emptyList(),
-    val visitedCodes: Set<String> = emptySet(),
-    val selectedFeature: com.example.tracemap.domain.model.RenderFeature? = null,
-    val selectedFootprintCount: Int = 0,
+    val currentFeatures: List<MapFeatureData> = emptyList(),
+    val provinceOverlays: List<MapFeatureData> = emptyList(),
+    val heatByCode: Map<String, RegionHeatInfo> = emptyMap(),
+    val overallStats: OverallStats = OverallStats(),
+    val maxVisitCount: Int = 0,
+    val showLabels: Boolean = true,
+    val colorMode: MapColorMode = MapColorMode.COVERAGE,
+    val selectedFeature: MapFeatureData? = null,
+    val selectedHeatInfo: RegionHeatInfo? = null,
+    val selectedDisplayPath: String = "",
+    val dataVersion: Int = 0,
     val error: String? = null
 )
-
-/**
- * 地图意图
- */
-sealed class MapIntent {
-    data class LoadData(val level: AdminLevel, val adminCode: AdminCode? = null) : MapIntent()
-    data class Transform(val transform: MapTransform) : MapIntent()
-    data class Tap(val position: Offset) : MapIntent()
-    data class DoubleTap(val position: Offset) : MapIntent()
-    data class SelectFeature(val adminCode: String) : MapIntent()
-    data class AddFootprint(val adminCode: String, val name: String) : MapIntent()
-    object RefreshVisitedCodes : MapIntent()
-    object ZoomIn : MapIntent()
-    object ZoomOut : MapIntent()
-    object ResetView : MapIntent()
-    object NavigateUp : MapIntent()
-}
-
-/**
- * 地图效果
- */
-sealed class MapEffect {
-    data class ShowAddFootprintDialog(val adminCode: String, val name: String) : MapEffect()
-    data class ShowError(val message: String) : MapEffect()
-}
-
-/**
- * 偏移量（UI层）
- */
-data class Offset(val x: Float, val y: Float)

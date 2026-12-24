@@ -11,17 +11,17 @@ data class GitHubRelease(
     @SerialName("tag_name")
     val tagName: String,
     @SerialName("name")
-    val name: String,
+    val name: String = "",
     @SerialName("body")
-    val body: String,
+    val body: String = "",
     @SerialName("html_url")
-    val htmlUrl: String,
+    val htmlUrl: String = "",
     @SerialName("published_at")
-    val publishedAt: String,
+    val publishedAt: String = "",
     @SerialName("prerelease")
-    val isPrerelease: Boolean,
+    val isPrerelease: Boolean = false,
     @SerialName("assets")
-    val assets: List<GitHubAsset>
+    val assets: List<GitHubAsset> = emptyList()
 )
 
 @Serializable
@@ -31,8 +31,19 @@ data class GitHubAsset(
     @SerialName("browser_download_url")
     val browserDownloadUrl: String,
     @SerialName("size")
-    val size: Long
+    val size: Long = 0L
 )
+
+/**
+ * 语义化版本号（修复 1.1 vs v1.1 误判更新的问题）
+ */
+data class SemVer(val major: Int, val minor: Int, val patch: Int) : Comparable<SemVer> {
+    override fun compareTo(other: SemVer): Int {
+        if (major != other.major) return major.compareTo(other.major)
+        if (minor != other.minor) return minor.compareTo(other.minor)
+        return patch.compareTo(other.patch)
+    }
+}
 
 /**
  * 应用版本信息
@@ -41,34 +52,40 @@ data class AppVersion(
     val versionCode: Int,
     val versionName: String
 ) {
-    companion object {
-        /**
-         * 从 GitHub release tag 解析版本
-         * 例如: v1.0.0 -> (10000, "1.0.0")
-         */
-        fun fromTag(tag: String): AppVersion? {
-            val version = tag.removePrefix("v")
-            val parts = version.split(".")
-            if (parts.size < 2) return null
+    val semVer: SemVer?
+        get() = parseSemVer(versionName)
 
-            return try {
-                val major = parts[0].toIntOrNull() ?: return null
-                val minor = parts.getOrNull(1)?.toIntOrNull() ?: 0
-                val patch = parts.getOrNull(2)?.toIntOrNull() ?: 0
-
-                // 版本号转换为数字: major * 10000 + minor * 100 + patch
-                val versionCode = major * 10000 + minor * 100 + patch
-                AppVersion(versionCode, version)
-            } catch (e: Exception) {
-                null
-            }
+    /**
+     * 严格比较语义化版本号（如 v1.1 与 1.1 相等，返回 false）
+     */
+    fun isNewerThan(current: AppVersion): Boolean {
+        val candidateSem = this.semVer
+        val currentSem = current.semVer
+        return if (candidateSem != null && currentSem != null) {
+            candidateSem > currentSem
+        } else {
+            versionCode > current.versionCode
         }
     }
 
-    /**
-     * 比较版本，返回是否比当前版本新
-     */
-    fun isNewerThan(current: AppVersion): Boolean {
-        return versionCode > current.versionCode
+    companion object {
+        private val SEMVER_REGEX = Regex("^[vV]?(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?.*$")
+
+        fun parseSemVer(raw: String): SemVer? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val match = SEMVER_REGEX.matchEntire(trimmed) ?: return null
+            val major = match.groupValues[1].toIntOrNull() ?: return null
+            val minor = match.groupValues[2].toIntOrNull() ?: 0
+            val patch = match.groupValues[3].toIntOrNull() ?: 0
+            return SemVer(major, minor, patch)
+        }
+
+        fun fromTag(tag: String): AppVersion? {
+            val sem = parseSemVer(tag) ?: return null
+            val normalizedName = tag.trim().removePrefix("v").removePrefix("V")
+            val code = sem.major * 10000 + sem.minor * 100 + sem.patch
+            return AppVersion(versionCode = code, versionName = normalizedName)
+        }
     }
 }
